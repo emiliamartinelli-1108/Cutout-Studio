@@ -1,0 +1,6 @@
+{
+  "name": "Cutout Studio",
+  "description": "A paper cutout stop-motion animation studio with rigged character sprites, onion skinning, timeline editing, and direct GIF and MP4 export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
