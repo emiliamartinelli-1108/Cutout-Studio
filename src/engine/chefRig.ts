@@ -11,7 +11,7 @@ import {
 } from "../types/studio";
 import { type SpriteSheetKey } from "../data/cartmanSprites";
 import { CHEF_SINGLE_EYE_INDICES } from "../data/chefSprites";
-import { type LoadedSprite, spriteAtlas } from "./spriteAtlas";
+import { drawImageMipmapped, type LoadedSprite, spriteAtlas } from "./spriteAtlas";
 import { getColoredSpriteCanvas } from "./partColorizer";
 import { getDirectionalShadow } from "./lightingRenderer";
 import { type ShadowRenderMode } from "./stanRig";
@@ -119,7 +119,7 @@ function drawSpriteAt(
   ctx.save();
   ctx.translate(drawX + dw / 2, drawY + dh / 2);
   ctx.scale((flipX ? -1 : 1) * scaleX, (flipY ? -1 : 1) * scaleY);
-  ctx.drawImage(sourceCanvas, -dw / 2, -dh / 2, dw, dh);
+  drawImageMipmapped(ctx, sourceCanvas, -dw / 2, -dh / 2, dw, dh);
   ctx.restore();
 }
 

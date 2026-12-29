@@ -13,7 +13,8 @@ function drawTransformedSource(
   source: HTMLImageElement | HTMLCanvasElement,
   srcW: number,
   srcH: number,
-  transform?: BackdropTransform
+  transform?: BackdropTransform,
+  smoothingQuality: ImageSmoothingQuality = "high"
 ): void {
   const t = { ...DEFAULT_BACKDROP_TRANSFORM, ...(transform ?? {}) };
   const cropL = Math.max(0, Math.min(0.45, t.cropLeft));
@@ -37,6 +38,8 @@ function drawTransformedSource(
   ctx.beginPath();
   ctx.rect(0, 0, STAGE_WIDTH, STAGE_HEIGHT);
   ctx.clip();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = smoothingQuality;
   ctx.fillStyle = "#FFFFFF";
   ctx.fillRect(0, 0, STAGE_WIDTH, STAGE_HEIGHT);
   ctx.drawImage(source, sx, sy, sw, sh, dx, dy, dw, dh);
@@ -54,7 +57,14 @@ export function drawBackdrop(
 
   if (backdrop === "custom-asset" && customAsset) {
     const canvas = getRenderedAssetCanvas(customAsset);
-    drawTransformedSource(ctx, canvas, customAsset.width, customAsset.height, transform);
+    drawTransformedSource(
+      ctx,
+      canvas,
+      canvas.width,
+      canvas.height,
+      transform,
+      "high"
+    );
     return;
   }
 

@@ -189,3 +189,86 @@ export class SpriteAtlas {
 }
 
 export const spriteAtlas = new SpriteAtlas();
+
+const mipmapChainCache = new WeakMap<HTMLCanvasElement, HTMLCanvasElement[]>();
+
+function getOrBuildMipLevel(
+  source: HTMLCanvasElement,
+  targetW: number,
+  targetH: number
+): HTMLCanvasElement {
+  const safeTargetW = Math.max(1, targetW);
+  const safeTargetH = Math.max(1, targetH);
+
+  // Fast path: skip mipmapping when source is <= 2.2x destination size so thin outlines stay pristine
+  if (source.width <= safeTargetW * 2.2 && source.height <= safeTargetH * 2.2) {
+    return source;
+  }
+
+  let chain = mipmapChainCache.get(source);
+  if (!chain) {
+    chain = [source];
+    mipmapChainCache.set(source, chain);
+  }
+
+  let chosen = chain[0];
+  for (let i = 1; i < chain.length; i++) {
+    const lvl = chain[i];
+    if (lvl.width >= safeTargetW && lvl.height >= safeTargetH) {
+      chosen = lvl;
+    } else {
+      break;
+    }
+  }
+
+  // Generate additional halved levels lazily until ratio is <= 2.2x
+  while (chosen.width > safeTargetW * 2.2 || chosen.height > safeTargetH * 2.2) {
+    const nextW = Math.max(1, Math.ceil(chosen.width / 2));
+    const nextH = Math.max(1, Math.ceil(chosen.height / 2));
+    if (nextW < 16 || nextH < 16) break;
+    if (nextW < safeTargetW && nextH < safeTargetH) break;
+
+    const existingIdx = chain.indexOf(chosen) + 1;
+    let next = chain[existingIdx];
+    if (!next) {
+      next = document.createElement("canvas");
+      next.width = nextW;
+      next.height = nextH;
+      const nctx = next.getContext("2d");
+      if (!nctx) break;
+      // Use bilinear ("medium") for exact 2x halving so zero negative-lobe ringing halos form on ink lines
+      nctx.imageSmoothingEnabled = true;
+      nctx.imageSmoothingQuality = "medium";
+      nctx.drawImage(chosen, 0, 0, nextW, nextH);
+      chain.push(next);
+    }
+    chosen = next;
+  }
+
+  return chosen;
+}
+
+/**
+ * Draws a canvas sprite/asset with progressive 2x mipmap downsampling so Canvas 2D
+ * never crushes high-res sprites (e.g. 2000px-4000px sheets) by >2x in one bilinear pass.
+ */
+export function drawImageMipmapped(
+  ctx: CanvasRenderingContext2D,
+  source: HTMLCanvasElement,
+  dx: number,
+  dy: number,
+  dw: number,
+  dh: number
+): void {
+  const m = ctx.getTransform();
+  const devScaleX = Math.hypot(m.a, m.b) || 1;
+  const devScaleY = Math.hypot(m.c, m.d) || 1;
+  const targetW = Math.abs(dw) * devScaleX;
+  const targetH = Math.abs(dh) * devScaleY;
+
+  const mip = getOrBuildMipLevel(source, targetW, targetH);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(mip, dx, dy, dw, dh);
+}
+

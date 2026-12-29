@@ -225,9 +225,8 @@ export type VectorTextureId =
   | "twill-paper"
   | "pebble-card"
   | "brushed-fiber"
-  | "cotton-speck"
   | "crinkle-grain"
-  | "smooth-matte";
+  | "dark-speck";
 
 export const VECTOR_TEXTURES: {
   id: Exclude<VectorTextureId, "none">;
@@ -238,9 +237,8 @@ export const VECTOR_TEXTURES: {
   { id: "twill-paper", label: "Diagonal Weave", src: "/assets/textures/twill-paper.png" },
   { id: "pebble-card", label: "Pebble Card", src: "/assets/textures/pebble-card.png" },
   { id: "brushed-fiber", label: "Brushed Fiber", src: "/assets/textures/brushed-fiber.png" },
-  { id: "cotton-speck", label: "Cotton Speck", src: "/assets/textures/cotton-speck.png" },
   { id: "crinkle-grain", label: "Crinkle Grain", src: "/assets/textures/crinkle-grain.png" },
-  { id: "smooth-matte", label: "Smooth Matte", src: "/assets/textures/smooth-matte.png" },
+  { id: "dark-speck", label: "Fine Speck", src: "/assets/textures/dark-speck.png" },
 ];
 
 export type CustomShapeKind =
@@ -253,6 +251,28 @@ export type CustomShapeKind =
   | "polygon"
   | "text";
 
+export interface VectorGradientStop {
+  offset: number; // 0..1
+  color: string; // hex, rgba(), or "transparent"
+}
+
+export interface VectorGradient {
+  type: "linear" | "radial";
+  angle: number; // degrees for linear (0 = left->right, 90 = top->bottom)
+  stops: VectorGradientStop[]; // >= 2 stops
+}
+
+export interface VectorPathPoint {
+  x: number;
+  y: number;
+  /** Incoming cubic Bezier handle offset relative to (x, y) */
+  hIn?: { x: number; y: number };
+  /** Outgoing cubic Bezier handle offset relative to (x, y) */
+  hOut?: { x: number; y: number };
+  /** Node handle symmetry mode (Scratch-style Curved vs Pointed) */
+  mode?: "curved" | "pointed" | "free";
+}
+
 export interface CustomAssetShape {
   id: string;
   kind: CustomShapeKind;
@@ -261,14 +281,16 @@ export interface CustomAssetShape {
   width: number; // base width (for rect/ellipse/triangle/star/text bbox)
   height: number; // base height
   rotation: number; // degrees
-  fill: string; // hex color or "transparent"
-  stroke: string; // hex color or "transparent"
+  fill: string; // hex, rgba(), or "transparent"
+  fillGradient?: VectorGradient | null; // optional linear/radial fill gradient
+  stroke: string; // hex, rgba(), or "transparent"
+  strokeGradient?: VectorGradient | null; // optional linear/radial stroke gradient
   strokeWidth: number;
   opacity: number; // 0..1
   flipX?: boolean;
   flipY?: boolean;
   cornerRadius?: number; // for rect
-  points?: { x: number; y: number }[]; // local offsets relative to (x, y) for line/brush/polygon
+  points?: VectorPathPoint[]; // local offsets relative to (x, y) for line/brush/polygon
   closed?: boolean; // for polygon
   text?: string; // for text
   fontSize?: number; // for text
@@ -278,19 +300,106 @@ export interface CustomAssetShape {
   textureScale?: number; // 0.4..3 (default 1.0)
 }
 
+export type AssetQualityPresetId = "draft" | "standard" | "high" | "ultra";
+
+export interface AssetQualityPreset {
+  id: AssetQualityPresetId;
+  label: string;
+  shortLabel: string;
+  description: string;
+  bgScale: number; // multiplier on 1280x720 background logical size
+  propScale: number; // multiplier on 512x512 prop logical size
+  smoothing: ImageSmoothingQuality;
+}
+
+export const ASSET_QUALITY_PRESETS: AssetQualityPreset[] = [
+  {
+    id: "draft",
+    label: "Draft",
+    shortLabel: "Draft",
+    description: "Fast lightweight preview",
+    bgScale: 0.5, // 640 x 360
+    propScale: 0.5, // 256 x 256
+    smoothing: "low",
+  },
+  {
+    id: "standard",
+    label: "Standard",
+    shortLabel: "Std",
+    description: "Balanced stage resolution",
+    bgScale: 1, // 1280 x 720
+    propScale: 1, // 512 x 512
+    smoothing: "medium",
+  },
+  {
+    id: "high",
+    label: "High",
+    shortLabel: "High",
+    description: "Sharp HD zoom & close-ups",
+    bgScale: 2, // 2560 x 1440
+    propScale: 2, // 1024 x 1024
+    smoothing: "high",
+  },
+  {
+    id: "ultra",
+    label: "Ultra",
+    shortLabel: "Ultra",
+    description: "Maximum 4K vector crispness",
+    bgScale: 3, // 3840 x 2160
+    propScale: 4, // 2048 x 2048
+    smoothing: "high",
+  },
+];
+
+export function getAssetQualityPreset(id?: AssetQualityPresetId): AssetQualityPreset {
+  return (
+    ASSET_QUALITY_PRESETS.find((p) => p.id === id) ?? ASSET_QUALITY_PRESETS[1]
+  );
+}
+
+export function getAssetQualityScale(
+  asset: Pick<CustomAsset, "kind" | "qualityPreset">
+): number {
+  const preset = getAssetQualityPreset(asset.qualityPreset);
+  return asset.kind === "background" ? preset.bgScale : preset.propScale;
+}
+
+export function getAssetRenderDimensions(
+  asset: Pick<CustomAsset, "kind" | "width" | "height" | "qualityPreset">
+): { width: number; height: number; scale: number } {
+  const scale = getAssetQualityScale(asset);
+  return {
+    width: Math.max(1, Math.round(asset.width * scale)),
+    height: Math.max(1, Math.round(asset.height * scale)),
+    scale,
+  };
+}
+
 export interface CustomAsset {
   id: string;
   name: string;
   kind: CustomAssetKind;
   width: number; // 1280 for background, 512 for prop
   height: number; // 720 for background, 512 for prop
-  backgroundColor: string; // solid base fill for backgrounds, "transparent" for props
+  qualityPreset?: AssetQualityPresetId; // supersampling preset (default "standard")
+  backgroundColor: string; // solid/rgba base fill for backgrounds, "transparent" for props
+  backgroundGradient?: VectorGradient | null; // optional gradient base for backgrounds
   backgroundTextureId?: VectorTextureId;
   backgroundTextureStrength?: number;
   backgroundTextureScale?: number;
   shapes: CustomAssetShape[];
   createdAt: number;
   updatedAt: number;
+}
+
+export interface PropAttachment {
+  characterId: string; // CharacterInstance.id
+  hand: "leftHand" | "rightHand";
+  offsetX: number; // local offset relative to hand pivot (unscaled by hand rotation)
+  offsetY: number;
+  rotationOffset: number; // degrees relative to hand world rotation
+  handBaseAngle?: number; // initial world hand angle when attached so prop stays oriented naturally
+  flipXOnAttach?: boolean; // character flipX state when attached so mirroring flips cleanly
 }
 
 export interface PropInstance {
@@ -309,6 +418,7 @@ export interface PropInstance {
   layer: "behind" | "front"; // behind all characters or in front of all characters
   showShadow?: boolean; // optional paper-cutout drop shadow
   locked?: boolean;
+  attachedTo?: PropAttachment | null; // optional character hand attachment
 }
 
 export interface AnimationFrame {
@@ -445,6 +555,15 @@ export function getSyncedMediaTime(
   const rel = animTimeSec - offsetSec;
   if (rel < 0 || rel >= length) return null;
   return start + rel;
+}
+
+export interface PlaybackClockState {
+  active: boolean;
+  animSec: number;
+  startAnimSec: number;
+  perfAnchorMs: number;
+  audioStartCtxSec: number | null;
+  usesAudioClock: boolean;
 }
 
 export interface StudioProject {

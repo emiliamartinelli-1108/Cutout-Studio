@@ -189,6 +189,12 @@ export function cloneFrame(frame: AnimationFrame): AnimationFrame {
     durationMultiplier: frame.durationMultiplier,
     marker: frame.marker,
     camera: frame.camera ? { ...frame.camera } : undefined,
+    props: frame.props
+      ? frame.props.map((p) => ({
+          ...p,
+          attachedTo: p.attachedTo ? { ...p.attachedTo } : p.attachedTo,
+        }))
+      : undefined,
     characters: frame.characters.map((c) => ({
       id: c.id,
       characterId: c.characterId,

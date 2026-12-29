@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowDownToLine,
+  ArrowLeft,
+  ArrowRight,
   ArrowUp,
   ArrowUpToLine,
   BookmarkPlus,
@@ -99,7 +101,16 @@ import {
   reorderLayerArray,
   resolveCharacterLayerOrder,
 } from "../engine/layerOrder";
+import { getAssetThumbnailUrl, subscribeAssetImageLoads } from "../engine/customAssets";
 import {
+  buildHandAttachment,
+  computeStageCharacterJoints,
+  detachPropFromHand,
+} from "../engine/propAttachment";
+import { type MultiFramePartShiftOptions } from "../engine/poseActions";
+import {
+  ASSET_QUALITY_PRESETS,
+  type AssetQualityPresetId,
   type BackdropId,
   type BackdropTransform,
   type CharacterId,
@@ -108,7 +119,11 @@ import {
   type CameraSettings,
   type CharacterPose,
   type ColorZoneId,
+  type CustomAsset,
+  type CustomAssetKind,
   type CustomPosePreset,
+  getAssetQualityPreset,
+  getAssetRenderDimensions,
   DEFAULT_CAMERA,
   DEFAULT_SHADOW_PARTS,
   LIGHTING_PRESETS,
@@ -117,6 +132,7 @@ import {
   PART_LABELS,
   type PartId,
   type PartTransform,
+  type PropInstance,
   type ReferenceVideoSettings,
   resolveMediaTrim,
   SHADOW_PART_LIST,
@@ -173,16 +189,32 @@ interface PartInspectorProps {
   missingRefVideoName?: string | null;
   onChangeLighting: (patch: Partial<LightingSettings>) => void;
   onSelectLightingPreset: (presetId: string) => void;
+  shadowStatus?: { onCount: number; totalCount: number; lightingVisible: boolean };
+  onApplyShadowsAll?: (
+    action:
+      | { type: "on" }
+      | { type: "off" }
+      | { type: "defaultParts" }
+      | { type: "togglePart"; part: ShadowPartId; value: boolean }
+      | { type: "copyCurrentParts" }
+  ) => void;
   onChangeProjectName: (name: string) => void;
   // Pose tools & custom library
   customPresets: CustomPosePreset[];
   hasCopiedPose: boolean;
   hasCopiedPart: boolean;
+  totalFrames?: number;
+  currentFrameIndex?: number;
   selectedFrameCount: number;
   onCopyPose: () => void;
   onPastePose: (scope: "current" | "selected") => void;
   onCopyPart: () => void;
   onPastePart: (scope: "current" | "selected") => void;
+  onOffsetPartsAcrossFrames?: (
+    parts: PartId[],
+    scope: "all" | "selected" | "fromCurrent",
+    options: MultiFramePartShiftOptions
+  ) => void;
   onSaveCustomPreset: (name: string, scope: "pose" | "face") => void;
   onApplyCustomPreset: (preset: CustomPosePreset) => void;
   onDeleteCustomPreset: (id: string) => void;
@@ -194,6 +226,29 @@ interface PartInspectorProps {
   onApplyCameraToAll: () => void;
   onInterpolateCameraSelected: () => void;
   onOpenStoragePanel?: () => void;
+  // Custom vector backgrounds & props
+  customAssets?: CustomAsset[];
+  customBackdropAssetId?: string | null;
+  frameProps?: PropInstance[];
+  selectedPropId?: string | null;
+  onSelectProp?: (id: string | null) => void;
+  onCreateCustomAsset?: (kind: CustomAssetKind) => void;
+  onEditCustomAsset?: (assetId: string) => void;
+  onDuplicateCustomAsset?: (assetId: string) => void;
+  onDeleteCustomAsset?: (assetId: string) => void;
+  onSelectCustomBackdropAsset?: (assetId: string) => void;
+  onChangeCustomAssetQuality?: (assetId: string, quality: AssetQualityPresetId) => void;
+  onAddPropToStage?: (assetId: string) => void;
+  onUpdateProp?: (
+    propId: string,
+    updater: (prev: PropInstance) => PropInstance,
+    commitHistory?: boolean,
+    actionLabel?: string
+  ) => void;
+  onDeleteProp?: (propId: string) => void;
+  onDuplicateProp?: (propId: string) => void;
+  onMovePropOrder?: (propId: string, dir: -1 | 1) => void;
+  onApplyPropToAllFrames?: (propId: string) => void;
 }
 
 type SpriteCategoryId =
@@ -516,15 +571,20 @@ export function PartInspector({
   missingRefVideoName = null,
   onChangeLighting,
   onSelectLightingPreset,
+  shadowStatus,
+  onApplyShadowsAll,
   onChangeProjectName,
   customPresets,
   hasCopiedPose,
   hasCopiedPart,
+  totalFrames = 1,
+  currentFrameIndex = 0,
   selectedFrameCount,
   onCopyPose,
   onPastePose,
   onCopyPart,
   onPastePart,
+  onOffsetPartsAcrossFrames,
   onSaveCustomPreset,
   onApplyCustomPreset,
   onDeleteCustomPreset,
@@ -534,6 +594,23 @@ export function PartInspector({
   onApplyCameraToAll,
   onInterpolateCameraSelected,
   onOpenStoragePanel,
+  customAssets = [],
+  customBackdropAssetId = null,
+  frameProps = [],
+  selectedPropId = null,
+  onSelectProp,
+  onCreateCustomAsset,
+  onEditCustomAsset,
+  onDuplicateCustomAsset,
+  onDeleteCustomAsset,
+  onSelectCustomBackdropAsset,
+  onChangeCustomAssetQuality,
+  onAddPropToStage,
+  onUpdateProp,
+  onDeleteProp,
+  onDuplicateProp,
+  onMovePropOrder,
+  onApplyPropToAllFrames,
 }: PartInspectorProps) {
   const [tab, setTab] = useState<"rig" | "layers" | "library" | "scene">("rig");
   const [draggingLayer, setDraggingLayer] = useState<CharacterLayerId | null>(null);
@@ -552,16 +629,35 @@ export function PartInspector({
   const [showLightingTone, setShowLightingTone] = useState(false);
   const [showLightingShadow, setShowLightingShadow] = useState(false);
   const [showShadowParts, setShowShadowParts] = useState(false);
+  const [shadowPartsScope, setShadowPartsScope] = useState<"all" | "current">("all");
   const [showPartAdvanced, setShowPartAdvanced] = useState(false);
   const [showSavePoseForm, setShowSavePoseForm] = useState(false);
+  const [showColorSwatches, setShowColorSwatches] = useState(false);
   const [newPresetName, setNewPresetName] = useState("");
   const [newPresetScope, setNewPresetScope] = useState<"pose" | "face">("pose");
   const [showCameraSection, setShowCameraSection] = useState(false);
   const [showAddCharMenu, setShowAddCharMenu] = useState(false);
+  const [showMultiShift, setShowMultiShift] = useState(false);
+  const [shiftParts, setShiftParts] = useState<PartId[]>(["leftHand", "rightHand"]);
+  const [shiftScope, setShiftScope] = useState<"all" | "selected" | "fromCurrent">("all");
+  const [shiftMode, setShiftMode] = useState<"uniform" | "gradual">("uniform");
+  const [shiftStep, setShiftStep] = useState<number>(2);
+  const [shiftCustomDx, setShiftCustomDx] = useState<number>(0);
+  const [shiftCustomDy, setShiftCustomDy] = useState<number>(0);
+  const [gradualStartY, setGradualStartY] = useState<number>(0);
+  const [gradualEndY, setGradualEndY] = useState<number>(10);
+  const [gradualStartX, setGradualStartX] = useState<number>(0);
+  const [gradualEndX, setGradualEndX] = useState<number>(0);
+  const [gradualEasing, setGradualEasing] = useState<"linear" | "smooth">("linear");
+  const [assetThumbTick, setAssetThumbTick] = useState(0);
   const addCharMenuRef = useRef<HTMLDivElement | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const videoFileRef = useRef<HTMLInputElement | null>(null);
   const resizeStartRef = useRef<{ x: number; startW: number } | null>(null);
+
+  useEffect(() => {
+    return subscribeAssetImageLoads(() => setAssetThumbTick((t) => t + 1));
+  }, []);
 
   useEffect(() => {
     if (!showAddCharMenu) return;
@@ -657,6 +753,20 @@ export function PartInspector({
     () => FACE_PART_BUTTONS.filter((pb) => !(isKenny && pb.hideForKenny)),
     [isKenny]
   );
+  const allValidPartButtons = useMemo(
+    () => [...bodyPartButtons, ...facePartButtons],
+    [bodyPartButtons, facePartButtons]
+  );
+  const validShiftParts = useMemo(() => {
+    const allowed = new Set(allValidPartButtons.map((b) => b.id));
+    return shiftParts.filter((id) => allowed.has(id));
+  }, [allValidPartButtons, shiftParts]);
+  const shiftTargetFrameCount =
+    shiftScope === "all"
+      ? totalFrames
+      : shiftScope === "fromCurrent"
+      ? Math.max(0, totalFrames - currentFrameIndex)
+      : Math.max(1, selectedFrameCount);
   const spriteCategoryTabs = useMemo(
     () =>
       SPRITE_CATEGORY_TABS.filter(
@@ -845,35 +955,60 @@ export function PartInspector({
 
   const toggleShadowPart = (part: ShadowPartId) => {
     if (!selectedCharacter) return;
+    const cur =
+      selectedCharacter.pose.shadowParts?.[part] ?? DEFAULT_SHADOW_PARTS[part];
+    const nextVal = !cur;
+    if (shadowPartsScope === "all" && onApplyShadowsAll) {
+      onApplyShadowsAll({ type: "togglePart", part, value: nextVal });
+      return;
+    }
     onUpdatePose(
       selectedCharacter.id,
       (p) => {
-        const cur = p.shadowParts?.[part] ?? DEFAULT_SHADOW_PARTS[part];
+        const nextParts = {
+          ...DEFAULT_SHADOW_PARTS,
+          ...(p.shadowParts ?? {}),
+          [part]: nextVal,
+        };
+        const anyOn = (Object.keys(nextParts) as ShadowPartId[]).some(
+          (k) => Boolean(nextParts[k])
+        );
         return {
           ...p,
-          showPaperShadow: true,
-          shadowParts: {
-            ...DEFAULT_SHADOW_PARTS,
-            ...(p.shadowParts ?? {}),
-            [part]: !cur,
-          },
+          showPaperShadow: anyOn,
+          shadowParts: nextParts,
         };
       },
       true
     );
   };
 
-  const setAllShadowParts = (val: boolean) => {
+  const resetShadowPartsToDefault = () => {
+    if (shadowPartsScope === "all" && onApplyShadowsAll) {
+      onApplyShadowsAll({ type: "defaultParts" });
+      return;
+    }
     if (!selectedCharacter) return;
-    const next: Record<ShadowPartId, boolean> = { ...DEFAULT_SHADOW_PARTS };
-    for (const item of SHADOW_PART_LIST) next[item.id] = val;
     onUpdatePose(
       selectedCharacter.id,
       (p) => ({
         ...p,
-        showPaperShadow: val,
-        shadowParts: next,
+        showPaperShadow: true,
+        shadowParts: { ...DEFAULT_SHADOW_PARTS },
       }),
+      true
+    );
+  };
+
+  const clearShadowParts = () => {
+    if (shadowPartsScope === "all" && onApplyShadowsAll) {
+      onApplyShadowsAll({ type: "off" });
+      return;
+    }
+    if (!selectedCharacter) return;
+    onUpdatePose(
+      selectedCharacter.id,
+      (p) => ({ ...p, showPaperShadow: false }),
       true
     );
   };
@@ -1055,8 +1190,8 @@ export function PartInspector({
       {tab === "rig" && (
         <div className="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-4">
           {characters.length > 1 && (
-            <section>
-              <h2 className="text-[11px] font-semibold text-neutral-500 mb-1.5">
+            <section className="space-y-1.5">
+              <h2 className="text-[11px] font-semibold uppercase tracking-[0.04em] text-neutral-500">
                 Active Rig
               </h2>
               <div className="flex flex-wrap gap-1">
@@ -1067,10 +1202,10 @@ export function PartInspector({
                       key={ch.id}
                       type="button"
                       onClick={() => onSelectCharacter(ch.id)}
-                      className={`px-2.5 py-1 rounded-md text-xs font-medium border transition-colors duration-150 truncate max-w-[140px] cursor-pointer ${
+                      className={`h-7 px-2.5 rounded-md text-xs font-medium border transition-colors duration-150 truncate max-w-[140px] cursor-pointer ${
                         isSel
                           ? "bg-neutral-950 text-white border-neutral-950"
-                          : "bg-white text-neutral-600 border-neutral-200 hover:text-neutral-950 hover:border-neutral-400"
+                          : "bg-white text-neutral-700 border-neutral-200 hover:text-neutral-950 hover:border-neutral-400"
                       }`}
                       title={ch.name}
                     >
@@ -1082,15 +1217,16 @@ export function PartInspector({
             </section>
           )}
 
-          <section className="space-y-2.5">
+          {/* Reference Poses & Clipboard */}
+          <section className={`space-y-2.5 ${characters.length > 1 ? "pt-3.5 border-t border-neutral-200" : ""}`}>
             <div className="flex items-center justify-between gap-2">
-              <h2 className="text-[11px] font-semibold text-neutral-500">
+              <h2 className="text-[11px] font-semibold uppercase tracking-[0.04em] text-neutral-500">
                 Reference Poses
               </h2>
               <button
                 type="button"
                 onClick={() => setShowSavePoseForm((v) => !v)}
-                className="inline-flex items-center gap-1 text-[10px] font-medium text-neutral-600 hover:text-neutral-950 cursor-pointer"
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-neutral-600 hover:text-neutral-950 cursor-pointer"
               >
                 <BookmarkPlus className="w-3 h-3" />
                 Save Pose
@@ -1111,71 +1247,75 @@ export function PartInspector({
 
             {/* Copy / Paste Pose & Part */}
             {selectedCharacter && (
-              <div className="grid grid-cols-2 gap-1 pt-0.5">
-                <button
-                  type="button"
-                  onClick={onCopyPose}
-                  className="inline-flex items-center justify-center gap-1 py-1 px-2 rounded text-[10px] font-medium bg-neutral-50 border border-neutral-200 text-neutral-700 hover:border-neutral-950 cursor-pointer"
-                  title="Copy full character pose"
-                >
-                  <ClipboardCopy className="w-3 h-3" />
-                  Copy Pose
-                </button>
-                <button
-                  type="button"
-                  disabled={!hasCopiedPose}
-                  onClick={() => onPastePose(selectedFrameCount > 1 ? "selected" : "current")}
-                  className="inline-flex items-center justify-center gap-1 py-1 px-2 rounded text-[10px] font-medium bg-neutral-50 border border-neutral-200 text-neutral-700 hover:border-neutral-950 disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
-                  title={
-                    selectedFrameCount > 1
-                      ? `Paste pose onto ${selectedFrameCount} selected frames`
-                      : "Paste copied pose onto current frame"
-                  }
-                >
-                  <ClipboardPaste className="w-3 h-3" />
-                  {selectedFrameCount > 1 ? `Paste (${selectedFrameCount})` : "Paste Pose"}
-                </button>
-                <button
-                  type="button"
-                  onClick={onCopyPart}
-                  disabled={selectedPart === "root"}
-                  className="inline-flex items-center justify-center gap-1 py-1 px-2 rounded text-[10px] font-medium bg-neutral-50 border border-neutral-200 text-neutral-700 hover:border-neutral-950 disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
-                  title="Copy selected part transform & sprite"
-                >
-                  <Copy className="w-3 h-3" />
-                  Copy Part
-                </button>
-                <button
-                  type="button"
-                  disabled={!hasCopiedPart || selectedPart === "root"}
-                  onClick={() => onPastePart(selectedFrameCount > 1 ? "selected" : "current")}
-                  className="inline-flex items-center justify-center gap-1 py-1 px-2 rounded text-[10px] font-medium bg-neutral-50 border border-neutral-200 text-neutral-700 hover:border-neutral-950 disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
-                >
-                  <ClipboardPaste className="w-3 h-3" />
-                  {selectedFrameCount > 1 ? `Paste Part (${selectedFrameCount})` : "Paste Part"}
-                </button>
+              <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+                <div className="inline-flex items-center h-7 rounded-md border border-neutral-200 bg-neutral-50 overflow-hidden divide-x divide-neutral-200">
+                  <button
+                    type="button"
+                    onClick={onCopyPose}
+                    className="flex-1 h-full inline-flex items-center justify-center gap-1 px-1.5 text-[10px] font-medium text-neutral-700 hover:text-neutral-950 hover:bg-white cursor-pointer"
+                    title="Copy full character pose"
+                  >
+                    <ClipboardCopy className="w-3 h-3" />
+                    Copy Pose
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!hasCopiedPose}
+                    onClick={() => onPastePose(selectedFrameCount > 1 ? "selected" : "current")}
+                    className="flex-1 h-full inline-flex items-center justify-center gap-1 px-1.5 text-[10px] font-medium text-neutral-700 hover:text-neutral-950 hover:bg-white disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+                    title={
+                      selectedFrameCount > 1
+                        ? `Paste pose onto ${selectedFrameCount} selected frames`
+                        : "Paste copied pose onto current frame"
+                    }
+                  >
+                    <ClipboardPaste className="w-3 h-3" />
+                    {selectedFrameCount > 1 ? `Paste (${selectedFrameCount})` : "Paste"}
+                  </button>
+                </div>
+                <div className="inline-flex items-center h-7 rounded-md border border-neutral-200 bg-neutral-50 overflow-hidden divide-x divide-neutral-200">
+                  <button
+                    type="button"
+                    onClick={onCopyPart}
+                    disabled={selectedPart === "root"}
+                    className="flex-1 h-full inline-flex items-center justify-center gap-1 px-1.5 text-[10px] font-medium text-neutral-700 hover:text-neutral-950 hover:bg-white disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+                    title="Copy selected part transform & sprite"
+                  >
+                    <Copy className="w-3 h-3" />
+                    Copy Part
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!hasCopiedPart || selectedPart === "root"}
+                    onClick={() => onPastePart(selectedFrameCount > 1 ? "selected" : "current")}
+                    className="flex-1 h-full inline-flex items-center justify-center gap-1 px-1.5 text-[10px] font-medium text-neutral-700 hover:text-neutral-950 hover:bg-white disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+                  >
+                    <ClipboardPaste className="w-3 h-3" />
+                    {selectedFrameCount > 1 ? `Paste (${selectedFrameCount})` : "Paste"}
+                  </button>
+                </div>
               </div>
             )}
 
             {/* Save Custom Pose / Expression Form */}
             {showSavePoseForm && selectedCharacter && (
-              <div className="rounded-md bg-neutral-50 border border-neutral-200 p-2 space-y-1.5">
+              <div className="rounded-md bg-neutral-50 border border-neutral-200 p-2.5 space-y-2">
                 <input
                   type="text"
                   value={newPresetName}
                   onChange={(e) => setNewPresetName(e.target.value)}
                   placeholder="Preset name (e.g. Surprised)"
-                  className="w-full px-2 py-1 rounded text-[11px] bg-white border border-neutral-200 focus:outline-none focus:ring-1 focus:ring-neutral-950"
+                  className="w-full px-2.5 py-1.5 rounded-md text-xs bg-white border border-neutral-200 focus:outline-none focus:ring-1 focus:ring-neutral-950"
                 />
                 <div className="flex items-center justify-between gap-1.5">
-                  <div className="flex gap-1">
+                  <div className="inline-flex items-center p-0.5 rounded-md bg-neutral-200/70">
                     <button
                       type="button"
                       onClick={() => setNewPresetScope("pose")}
-                      className={`px-2 py-0.5 rounded text-[10px] font-medium border cursor-pointer ${
+                      className={`px-2 py-0.5 rounded text-[10px] font-medium cursor-pointer ${
                         newPresetScope === "pose"
-                          ? "bg-neutral-950 text-white border-neutral-950"
-                          : "bg-white text-neutral-600 border-neutral-200"
+                          ? "bg-neutral-950 text-white"
+                          : "text-neutral-600 hover:text-neutral-950"
                       }`}
                     >
                       Full Pose
@@ -1183,10 +1323,10 @@ export function PartInspector({
                     <button
                       type="button"
                       onClick={() => setNewPresetScope("face")}
-                      className={`px-2 py-0.5 rounded text-[10px] font-medium border cursor-pointer ${
+                      className={`px-2 py-0.5 rounded text-[10px] font-medium cursor-pointer ${
                         newPresetScope === "face"
-                          ? "bg-neutral-950 text-white border-neutral-950"
-                          : "bg-white text-neutral-600 border-neutral-200"
+                          ? "bg-neutral-950 text-white"
+                          : "text-neutral-600 hover:text-neutral-950"
                       }`}
                     >
                       Face Only
@@ -1199,7 +1339,7 @@ export function PartInspector({
                       setNewPresetName("");
                       setShowSavePoseForm(false);
                     }}
-                    className="px-2 py-0.5 rounded text-[10px] font-medium bg-neutral-950 text-white cursor-pointer"
+                    className="h-6 px-2.5 rounded-md text-[11px] font-medium bg-neutral-950 text-white hover:bg-neutral-800 cursor-pointer"
                   >
                     Save
                   </button>
@@ -1209,8 +1349,8 @@ export function PartInspector({
 
             {/* Saved Custom Presets for current character */}
             {customPresets.filter((p) => p.characterId === charType).length > 0 && (
-              <div className="space-y-1 pt-0.5">
-                <span className="block text-[10px] font-semibold text-neutral-400">
+              <div className="space-y-1.5 pt-1">
+                <span className="block text-[10px] font-semibold uppercase tracking-[0.04em] text-neutral-400">
                   Saved ({customPresets.filter((p) => p.characterId === charType).length})
                 </span>
                 <div className="flex flex-wrap gap-1">
@@ -1219,7 +1359,7 @@ export function PartInspector({
                     .map((cp) => (
                       <div
                         key={cp.id}
-                        className="inline-flex items-center rounded border border-neutral-200 bg-white overflow-hidden"
+                        className="inline-flex items-center rounded-md border border-neutral-200 bg-white overflow-hidden"
                       >
                         <button
                           type="button"
@@ -1247,11 +1387,10 @@ export function PartInspector({
             )}
           </section>
 
-          <div className="h-px bg-neutral-100" />
-
-          <section className="space-y-2.5">
+          {/* Body & Face Part Selector */}
+          <section className="pt-3.5 border-t border-neutral-200 space-y-3">
             <div>
-              <h2 className="text-[11px] font-semibold text-neutral-500 mb-1.5">
+              <h2 className="text-[11px] font-semibold uppercase tracking-[0.04em] text-neutral-500 mb-1.5">
                 Body &amp; Limbs
               </h2>
               <div className="grid grid-cols-3 gap-1">
@@ -1276,7 +1415,7 @@ export function PartInspector({
             </div>
 
             <div>
-              <h2 className="text-[11px] font-semibold text-neutral-500 mb-1.5">
+              <h2 className="text-[11px] font-semibold uppercase tracking-[0.04em] text-neutral-500 mb-1.5">
                 Face
               </h2>
               <div className={`grid gap-1 ${isKenny ? "grid-cols-3" : "grid-cols-4"}`}>
@@ -1301,8 +1440,9 @@ export function PartInspector({
             </div>
           </section>
 
+          {/* Selected Part Transform & Color */}
           {pose && selectedCharacter && (
-            <section className="rounded-lg bg-neutral-50 p-3 border border-neutral-200 space-y-3">
+            <section className="pt-3.5 border-t border-neutral-200 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-xs font-semibold text-neutral-950 truncate">
                   {selectedPart === "hat" && isKenny ? "Hood" : PART_LABELS[selectedPart]}
@@ -1903,7 +2043,7 @@ export function PartInspector({
                     </button>
                   </div>
 
-                  {/* Compact zone selector rows — click a row to edit it with the shared palette */}
+                  {/* Compact zone selector rows — click a row to target swatches */}
                   <div className="space-y-1">
                     {activeColorZones.map((zone) => {
                       const currentHex = pose.partColors?.[zone.id] ?? zone.defaultHex;
@@ -1921,8 +2061,8 @@ export function PartInspector({
                           }}
                           className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-md border transition-colors cursor-pointer ${
                             isFocused
-                              ? "bg-white border-neutral-950"
-                              : "bg-white/60 border-neutral-200 hover:border-neutral-400"
+                              ? "bg-neutral-50 border-neutral-950"
+                              : "bg-white border-neutral-200 hover:border-neutral-400"
                           }`}
                         >
                           <div className="flex items-center gap-2 min-w-0">
@@ -1970,63 +2110,493 @@ export function PartInspector({
                     })}
                   </div>
 
-                  {/* Single shared preset palette targeting the active zone */}
-                  <div className="space-y-1.5 pt-1">
+                  {/* Collapsible shared preset palette targeting the active zone */}
+                  <div className="pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowColorSwatches((v) => !v)}
+                      aria-expanded={showColorSwatches}
+                      className="w-full flex items-center justify-between py-1 text-[11px] font-medium text-neutral-600 hover:text-neutral-950 transition-colors cursor-pointer"
+                    >
+                      <span>Preset Swatches ({focusedColorZone.label})</span>
+                      {showColorSwatches ? (
+                        <ChevronDown className="w-3.5 h-3.5 text-neutral-400" />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5 text-neutral-400" />
+                      )}
+                    </button>
+
+                    {showColorSwatches && (
+                      <div className="space-y-1.5 pt-1.5">
+                        <div className="flex flex-wrap gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setPaletteGroup("all")}
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-medium border cursor-pointer ${
+                              paletteGroup === "all"
+                                ? "bg-neutral-950 text-white border-neutral-950"
+                                : "bg-white text-neutral-600 border-neutral-200 hover:border-neutral-400"
+                            }`}
+                          >
+                            All
+                          </button>
+                          {COLOR_PALETTE_GROUPS.map((g) => (
+                            <button
+                              key={g.id}
+                              type="button"
+                              onClick={() => setPaletteGroup(g.id)}
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-medium border cursor-pointer ${
+                                paletteGroup === g.id
+                                  ? "bg-neutral-950 text-white border-neutral-950"
+                                  : "bg-white text-neutral-600 border-neutral-200 hover:border-neutral-400"
+                              }`}
+                            >
+                              {g.label.split(" ")[0]}
+                            </button>
+                          ))}
+                        </div>
+
+                        <div className="space-y-1">
+                          {visiblePaletteGroups.map((grp) => (
+                            <div key={grp.id} className="grid grid-cols-8 gap-1">
+                              {grp.colors.map((sw) => {
+                                const activeHex =
+                                  pose.partColors?.[focusedColorZone.id] ??
+                                  focusedColorZone.defaultHex;
+                                const selected = activeHex.toLowerCase() === sw.toLowerCase();
+                                return (
+                                  <button
+                                    key={sw}
+                                    type="button"
+                                    onClick={() => setZoneColor(focusedColorZone.id, sw)}
+                                    style={{ backgroundColor: sw }}
+                                    className={`w-full aspect-square rounded-[3px] cursor-pointer transition-transform hover:scale-110 ${
+                                      selected
+                                        ? "ring-2 ring-neutral-950 ring-offset-1 scale-105"
+                                        : "border border-black/15"
+                                    }`}
+                                    title={`${focusedColorZone.label}: ${sw}`}
+                                    aria-label={`Set ${focusedColorZone.label} to ${sw}`}
+                                  />
+                                );
+                              })}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
+
+          {pose && selectedCharacter && onOffsetPartsAcrossFrames && (
+            <section className="pt-3.5 border-t border-neutral-200 space-y-2.5">
+              <button
+                type="button"
+                onClick={() => setShowMultiShift((v) => !v)}
+                aria-expanded={showMultiShift}
+                className="w-full flex items-center justify-between gap-2 text-left cursor-pointer group"
+              >
+                <div className="min-w-0">
+                  <h3 className="text-[11px] font-semibold uppercase tracking-[0.04em] text-neutral-500 group-hover:text-neutral-950 truncate">
+                    Shift Parts Across Frames
+                  </h3>
+                  <p className="text-[10px] text-neutral-400 truncate mt-0.5">
+                    Keeps per-frame motion ({validShiftParts.length} part
+                    {validShiftParts.length === 1 ? "" : "s"} · {shiftTargetFrameCount}f)
+                  </p>
+                </div>
+                {showMultiShift ? (
+                  <ChevronDown className="w-3.5 h-3.5 text-neutral-400 shrink-0" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5 text-neutral-400 shrink-0" />
+                )}
+              </button>
+
+              {showMultiShift && (
+                <div className="space-y-3 pt-1">
+                  {/* Quick group presets */}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-medium text-neutral-500">
+                        Parts to Shift
+                      </span>
+                      <span className="font-mono-num text-[10px] text-neutral-400">
+                        {validShiftParts.length} selected
+                      </span>
+                    </div>
                     <div className="flex flex-wrap gap-1">
-                      <button
-                        type="button"
-                        onClick={() => setPaletteGroup("all")}
-                        className={`px-1.5 py-0.5 rounded text-[10px] font-medium border cursor-pointer ${
-                          paletteGroup === "all"
-                            ? "bg-neutral-950 text-white border-neutral-950"
-                            : "bg-white text-neutral-600 border-neutral-200 hover:border-neutral-400"
-                        }`}
-                      >
-                        All
-                      </button>
-                      {COLOR_PALETTE_GROUPS.map((g) => (
+                      {(
+                        [
+                          { label: "Both Hands", parts: ["leftHand", "rightHand"] as PartId[] },
+                          { label: "Both Arms", parts: ["leftArm", "rightArm"] as PartId[] },
+                          { label: "Brows", parts: ["leftBrow", "rightBrow"] as PartId[] },
+                          {
+                            label: "Face",
+                            parts: (isKenny
+                              ? ["eyes", "leftBrow", "rightBrow"]
+                              : ["eyes", "leftBrow", "rightBrow", "mouth"]) as PartId[],
+                          },
+                          { label: "Current", parts: [selectedPart] as PartId[] },
+                        ] as const
+                      ).map((preset) => {
+                        const isMatch =
+                          validShiftParts.length === preset.parts.length &&
+                          preset.parts.every((p) => validShiftParts.includes(p));
+                        return (
+                          <button
+                            key={preset.label}
+                            type="button"
+                            onClick={() => setShiftParts([...preset.parts])}
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-medium border cursor-pointer transition-colors ${
+                              isMatch
+                                ? "bg-neutral-950 text-white border-neutral-950"
+                                : "bg-white text-neutral-600 border-neutral-200 hover:border-neutral-400 hover:text-neutral-950"
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Multi-select grid of valid rig parts */}
+                    <div className="grid grid-cols-4 gap-1 pt-0.5">
+                      {allValidPartButtons.map((pb) => {
+                        const checked = validShiftParts.includes(pb.id);
+                        return (
+                          <button
+                            key={pb.id}
+                            type="button"
+                            onClick={() =>
+                              setShiftParts((prev) =>
+                                prev.includes(pb.id)
+                                  ? prev.filter((id) => id !== pb.id)
+                                  : [...prev, pb.id]
+                              )
+                            }
+                            className={`px-1 py-1 rounded text-[10px] font-medium border truncate cursor-pointer transition-colors ${
+                              checked
+                                ? "bg-neutral-950 text-white border-neutral-950"
+                                : "bg-white text-neutral-600 border-neutral-200 hover:border-neutral-400 hover:text-neutral-950"
+                            }`}
+                            title={`Toggle ${PART_LABELS[pb.id]}`}
+                          >
+                            {pb.short}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Frame scope */}
+                  <div className="space-y-1">
+                    <span className="block text-[10px] font-medium text-neutral-500">
+                      Frames
+                    </span>
+                    <div className="grid grid-cols-3 gap-1">
+                      {(
+                        [
+                          { id: "all", label: `Every (${totalFrames})` },
+                          {
+                            id: "selected",
+                            label:
+                              selectedFrameCount > 1
+                                ? `Sel (${selectedFrameCount})`
+                                : `Cur (F${currentFrameIndex + 1})`,
+                          },
+                          { id: "fromCurrent", label: `F${currentFrameIndex + 1}→End` },
+                        ] as const
+                      ).map((opt) => (
                         <button
-                          key={g.id}
+                          key={opt.id}
                           type="button"
-                          onClick={() => setPaletteGroup(g.id)}
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-medium border cursor-pointer ${
-                            paletteGroup === g.id
+                          onClick={() => setShiftScope(opt.id)}
+                          className={`py-1 px-1 rounded text-[10px] font-medium border truncate cursor-pointer transition-colors ${
+                            shiftScope === opt.id
                               ? "bg-neutral-950 text-white border-neutral-950"
                               : "bg-white text-neutral-600 border-neutral-200 hover:border-neutral-400"
                           }`}
                         >
-                          {g.label.split(" ")[0]}
+                          {opt.label}
                         </button>
                       ))}
                     </div>
-
-                    <div className="space-y-1">
-                      {visiblePaletteGroups.map((grp) => (
-                        <div key={grp.id} className="grid grid-cols-8 gap-1">
-                          {grp.colors.map((sw) => {
-                            const activeHex =
-                              pose.partColors?.[focusedColorZone.id] ?? focusedColorZone.defaultHex;
-                            const selected = activeHex.toLowerCase() === sw.toLowerCase();
-                            return (
-                              <button
-                                key={sw}
-                                type="button"
-                                onClick={() => setZoneColor(focusedColorZone.id, sw)}
-                                style={{ backgroundColor: sw }}
-                                className={`w-full aspect-square rounded-[3px] cursor-pointer transition-transform hover:scale-110 ${
-                                  selected
-                                    ? "ring-2 ring-neutral-950 ring-offset-1 scale-105"
-                                    : "border border-black/15"
-                                }`}
-                                title={`${focusedColorZone.label}: ${sw}`}
-                                aria-label={`Set ${focusedColorZone.label} to ${sw}`}
-                              />
-                            );
-                          })}
-                        </div>
-                      ))}
-                    </div>
                   </div>
+
+                  {/* Shift Mode: Uniform nudge vs Gradual ramp */}
+                  <div className="grid grid-cols-2 gap-1 p-0.5 rounded-md bg-neutral-200/70 border border-neutral-200">
+                    <button
+                      type="button"
+                      onClick={() => setShiftMode("uniform")}
+                      className={`py-1 rounded text-[10px] font-medium transition-colors cursor-pointer ${
+                        shiftMode === "uniform"
+                          ? "bg-neutral-950 text-white"
+                          : "text-neutral-600 hover:text-neutral-950"
+                      }`}
+                    >
+                      Same Each Frame
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShiftMode("gradual")}
+                      className={`py-1 rounded text-[10px] font-medium transition-colors cursor-pointer ${
+                        shiftMode === "gradual"
+                          ? "bg-neutral-950 text-white"
+                          : "text-neutral-600 hover:text-neutral-950"
+                      }`}
+                    >
+                      Gradual Start→End
+                    </button>
+                  </div>
+
+                  {shiftMode === "uniform" ? (
+                    <div className="space-y-2">
+                      {/* Step size row */}
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="text-[10px] font-medium text-neutral-500">
+                          Step (px)
+                        </span>
+                        <div className="flex items-center gap-1">
+                          {[1, 2, 5, 10].map((val) => (
+                            <button
+                              key={val}
+                              type="button"
+                              onClick={() => setShiftStep(val)}
+                              className={`px-1.5 py-0.5 rounded font-mono-num text-[10px] font-medium border cursor-pointer ${
+                                shiftStep === val
+                                  ? "bg-neutral-950 text-white border-neutral-950"
+                                  : "bg-white text-neutral-600 border-neutral-200 hover:border-neutral-400"
+                              }`}
+                            >
+                              {val}
+                            </button>
+                          ))}
+                          <NumericValueInput
+                            value={shiftStep}
+                            min={0.5}
+                            max={100}
+                            step={0.5}
+                            ariaLabel="Shift step pixels"
+                            className="w-[52px]"
+                            onChange={setShiftStep}
+                          />
+                        </div>
+                      </div>
+
+                      {/* Instant directional nudge buttons */}
+                      <div className="grid grid-cols-4 gap-1">
+                        <button
+                          type="button"
+                          disabled={validShiftParts.length === 0}
+                          onClick={() =>
+                            onOffsetPartsAcrossFrames(validShiftParts, shiftScope, {
+                              dx: -shiftStep,
+                              dy: 0,
+                              mode: "uniform",
+                            })
+                          }
+                          className="inline-flex items-center justify-center gap-1 py-1.5 rounded bg-white border border-neutral-200 text-[10px] font-medium text-neutral-800 hover:border-neutral-950 hover:bg-neutral-100 disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+                          title={`Move left ${shiftStep}px across ${shiftTargetFrameCount} frame(s)`}
+                        >
+                          <ArrowLeft className="w-3 h-3" /> Left
+                        </button>
+                        <button
+                          type="button"
+                          disabled={validShiftParts.length === 0}
+                          onClick={() =>
+                            onOffsetPartsAcrossFrames(validShiftParts, shiftScope, {
+                              dx: 0,
+                              dy: -shiftStep,
+                              mode: "uniform",
+                            })
+                          }
+                          className="inline-flex items-center justify-center gap-1 py-1.5 rounded bg-white border border-neutral-200 text-[10px] font-medium text-neutral-800 hover:border-neutral-950 hover:bg-neutral-100 disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+                          title={`Move up ${shiftStep}px across ${shiftTargetFrameCount} frame(s)`}
+                        >
+                          <ArrowUp className="w-3 h-3" /> Up
+                        </button>
+                        <button
+                          type="button"
+                          disabled={validShiftParts.length === 0}
+                          onClick={() =>
+                            onOffsetPartsAcrossFrames(validShiftParts, shiftScope, {
+                              dx: 0,
+                              dy: shiftStep,
+                              mode: "uniform",
+                            })
+                          }
+                          className="inline-flex items-center justify-center gap-1 py-1.5 rounded bg-white border border-neutral-200 text-[10px] font-medium text-neutral-800 hover:border-neutral-950 hover:bg-neutral-100 disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+                          title={`Move down ${shiftStep}px across ${shiftTargetFrameCount} frame(s)`}
+                        >
+                          <ArrowDown className="w-3 h-3" /> Down
+                        </button>
+                        <button
+                          type="button"
+                          disabled={validShiftParts.length === 0}
+                          onClick={() =>
+                            onOffsetPartsAcrossFrames(validShiftParts, shiftScope, {
+                              dx: shiftStep,
+                              dy: 0,
+                              mode: "uniform",
+                            })
+                          }
+                          className="inline-flex items-center justify-center gap-1 py-1.5 rounded bg-white border border-neutral-200 text-[10px] font-medium text-neutral-800 hover:border-neutral-950 hover:bg-neutral-100 disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+                          title={`Move right ${shiftStep}px across ${shiftTargetFrameCount} frame(s)`}
+                        >
+                          Right <ArrowRight className="w-3 h-3" />
+                        </button>
+                      </div>
+
+                      {/* Exact X / Y delta apply row */}
+                      <div className="flex items-center gap-1.5 pt-0.5">
+                        <span className="text-[10px] text-neutral-500 shrink-0">ΔX</span>
+                        <NumericValueInput
+                          value={shiftCustomDx}
+                          min={-300}
+                          max={300}
+                          step={1}
+                          ariaLabel="Custom X shift"
+                          className="w-[58px]"
+                          onChange={setShiftCustomDx}
+                        />
+                        <span className="text-[10px] text-neutral-500 shrink-0">ΔY</span>
+                        <NumericValueInput
+                          value={shiftCustomDy}
+                          min={-300}
+                          max={300}
+                          step={1}
+                          ariaLabel="Custom Y shift"
+                          className="w-[58px]"
+                          onChange={setShiftCustomDy}
+                        />
+                        <button
+                          type="button"
+                          disabled={
+                            validShiftParts.length === 0 ||
+                            (Math.abs(shiftCustomDx) < 1e-4 &&
+                              Math.abs(shiftCustomDy) < 1e-4)
+                          }
+                          onClick={() =>
+                            onOffsetPartsAcrossFrames(validShiftParts, shiftScope, {
+                              dx: shiftCustomDx,
+                              dy: shiftCustomDy,
+                              mode: "uniform",
+                            })
+                          }
+                          className="flex-1 py-1 px-2 rounded bg-neutral-950 text-white text-[10px] font-medium hover:bg-neutral-800 disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+                        >
+                          Apply
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[10px] text-neutral-500">Start Y</span>
+                          <NumericValueInput
+                            value={gradualStartY}
+                            min={-300}
+                            max={300}
+                            step={1}
+                            suffix="px"
+                            ariaLabel="Gradual start Y offset"
+                            className="w-[66px]"
+                            onChange={setGradualStartY}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[10px] text-neutral-500">End Y</span>
+                          <NumericValueInput
+                            value={gradualEndY}
+                            min={-300}
+                            max={300}
+                            step={1}
+                            suffix="px"
+                            ariaLabel="Gradual end Y offset"
+                            className="w-[66px]"
+                            onChange={setGradualEndY}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[10px] text-neutral-500">Start X</span>
+                          <NumericValueInput
+                            value={gradualStartX}
+                            min={-300}
+                            max={300}
+                            step={1}
+                            suffix="px"
+                            ariaLabel="Gradual start X offset"
+                            className="w-[66px]"
+                            onChange={setGradualStartX}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[10px] text-neutral-500">End X</span>
+                          <NumericValueInput
+                            value={gradualEndX}
+                            min={-300}
+                            max={300}
+                            step={1}
+                            suffix="px"
+                            ariaLabel="Gradual end X offset"
+                            className="w-[66px]"
+                            onChange={setGradualEndX}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-1.5">
+                        <div className="flex gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setGradualEasing("linear")}
+                            className={`px-2 py-1 rounded text-[10px] font-medium border cursor-pointer ${
+                              gradualEasing === "linear"
+                                ? "bg-neutral-950 text-white border-neutral-950"
+                                : "bg-white text-neutral-600 border-neutral-200"
+                            }`}
+                          >
+                            Linear
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setGradualEasing("smooth")}
+                            className={`px-2 py-1 rounded text-[10px] font-medium border cursor-pointer ${
+                              gradualEasing === "smooth"
+                                ? "bg-neutral-950 text-white border-neutral-950"
+                                : "bg-white text-neutral-600 border-neutral-200"
+                            }`}
+                          >
+                            Smooth
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={validShiftParts.length === 0}
+                          onClick={() =>
+                            onOffsetPartsAcrossFrames(validShiftParts, shiftScope, {
+                              dx: gradualEndX,
+                              dy: gradualEndY,
+                              startDx: gradualStartX,
+                              startDy: gradualStartY,
+                              mode: "gradual",
+                              easing: gradualEasing,
+                            })
+                          }
+                          className="flex-1 py-1 px-2 rounded bg-neutral-950 text-white text-[10px] font-medium hover:bg-neutral-800 disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+                        >
+                          Apply Across {shiftTargetFrameCount}f
+                        </button>
+                      </div>
+                      <p className="text-[10px] text-neutral-500">
+                        +Y moves down, -Y moves up cleanly across the frame range.
+                      </p>
+                    </div>
+                  )}
                 </div>
               )}
             </section>
@@ -2037,7 +2607,10 @@ export function PartInspector({
       {/* SPRITES LIBRARY TAB */}
       {tab === "library" && (
         <div className="flex-1 min-h-0 flex flex-col">
-          <div className="p-2.5 border-b border-neutral-200 shrink-0">
+          <div className="px-3.5 py-2.5 border-b border-neutral-200 shrink-0 space-y-1.5">
+            <span className="block text-[10px] font-semibold uppercase tracking-[0.04em] text-neutral-500">
+              Part Category
+            </span>
             <div className="grid grid-cols-4 gap-1">
               {spriteCategoryTabs.map((cat) => {
                 const active = spriteCat === cat.id;
@@ -2341,9 +2914,9 @@ export function PartInspector({
       {tab === "layers" && (
         <div className="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-4">
           {characters.length > 1 && (
-            <section className="space-y-1.5">
+            <section className="space-y-2">
               <div className="flex items-center justify-between gap-2">
-                <h2 className="text-[11px] font-semibold text-neutral-500">
+                <h2 className="text-[11px] font-semibold uppercase tracking-[0.04em] text-neutral-500">
                   Characters
                 </h2>
                 <span className="text-[10px] text-neutral-400">
@@ -2358,10 +2931,10 @@ export function PartInspector({
                   return (
                     <div
                       key={ch.id}
-                      className={`flex items-center gap-1.5 px-2 py-1.5 rounded-md border text-xs transition-colors ${
+                      className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border text-xs transition-colors ${
                         isSel
                           ? "bg-neutral-950 text-white border-neutral-950"
-                          : "bg-neutral-50 text-neutral-800 border-neutral-200 hover:border-neutral-400"
+                          : "bg-white text-neutral-800 border-neutral-200 hover:border-neutral-400"
                       }`}
                     >
                       <button
@@ -2404,11 +2977,11 @@ export function PartInspector({
           )}
 
           {selectedCharacter && pose ? (
-            <section className="space-y-2">
+            <section className={`space-y-2 ${characters.length > 1 ? "pt-3.5 border-t border-neutral-200" : ""}`}>
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
-                  <h2 className="text-[11px] font-semibold text-neutral-500 truncate">
-                    {selectedCharacter.name}
+                  <h2 className="text-[11px] font-semibold uppercase tracking-[0.04em] text-neutral-500 truncate">
+                    {selectedCharacter.name} Stack
                   </h2>
                   <p className="text-[10px] text-neutral-400">
                     Top = in front · Bottom = behind
@@ -2767,23 +3340,23 @@ export function PartInspector({
         </div>
       )}
 
-      {/* SCENE TAB — ordered by workflow priority */}
+      {/* SCENE TAB — cleanly grouped by Project, Cast, Backdrop, Props, Reference Video, Camera & Lighting */}
       {tab === "scene" && (
         <div className="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-4">
           {/* 1. Project */}
-          <div className="space-y-1.5">
+          <div className="space-y-2">
             <div className="flex items-center justify-between gap-2">
               <label
                 htmlFor="project-name-input"
-                className="block text-[11px] font-semibold text-neutral-500"
+                className="block text-[11px] font-semibold uppercase tracking-[0.04em] text-neutral-500"
               >
-                Project Name
+                Project
               </label>
               {onOpenStoragePanel && (
                 <button
                   type="button"
                   onClick={onOpenStoragePanel}
-                  className="inline-flex items-center gap-1 text-[10px] font-medium text-neutral-500 hover:text-neutral-950 cursor-pointer"
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-neutral-500 hover:text-neutral-950 cursor-pointer"
                 >
                   <HardDrive className="w-3 h-3" />
                   Storage
@@ -2800,13 +3373,13 @@ export function PartInspector({
             />
           </div>
 
-          <div className="h-px bg-neutral-100" />
+          <div className="h-px bg-neutral-200" />
 
           {/* 2. Characters & Size */}
           <div>
             <div className="flex items-center justify-between gap-2 mb-2">
-              <h2 className="text-[11px] font-semibold text-neutral-500">
-                Characters ({characters.length})
+              <h2 className="text-[11px] font-semibold uppercase tracking-[0.04em] text-neutral-500">
+                Cast ({characters.length})
               </h2>
               <div ref={addCharMenuRef} className="relative">
                 <button
@@ -3067,11 +3640,11 @@ export function PartInspector({
             )}
           </div>
 
-          <div className="h-px bg-neutral-100" />
+          <div className="h-px bg-neutral-200" />
 
           {/* 3. Backdrop */}
-          <div className="space-y-2">
-            <h2 className="text-[11px] font-semibold text-neutral-500">
+          <div className="space-y-2.5">
+            <h2 className="text-[11px] font-semibold uppercase tracking-[0.04em] text-neutral-500">
               Backdrop
             </h2>
             <div className="grid grid-cols-2 gap-1.5">
@@ -3207,17 +3780,768 @@ export function PartInspector({
                 )}
               </div>
             )}
+
+            {/* Custom Vector Backgrounds */}
+            {onCreateCustomAsset && (
+              <div className="pt-1.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-neutral-500">
+                    Vector Backgrounds
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onCreateCustomAsset("background")}
+                    className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-neutral-950 text-white text-[11px] font-medium hover:bg-neutral-800 cursor-pointer whitespace-nowrap"
+                  >
+                    <Plus className="w-3 h-3" />
+                    Draw BG
+                  </button>
+                </div>
+                {customAssets.filter((a) => a.kind === "background").length === 0 ? (
+                  <p className="text-[11px] text-neutral-400 leading-relaxed">
+                    Draw custom vector backgrounds with tracing references and paper textures.
+                  </p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {customAssets
+                      .filter((a) => a.kind === "background")
+                      .map((bg) => {
+                        const isActive =
+                          backdrop === "custom-asset" && customBackdropAssetId === bg.id;
+                        void assetThumbTick;
+                        const thumbUrl = getAssetThumbnailUrl(bg, 112);
+                        return (
+                          <div
+                            key={bg.id}
+                            className={`flex items-center gap-2 p-1.5 rounded-md border transition-colors ${
+                              isActive
+                                ? "border-neutral-950 bg-neutral-50"
+                                : "border-neutral-200 bg-white hover:border-neutral-400"
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => onSelectCustomBackdropAsset?.(bg.id)}
+                              className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer"
+                              title="Use as stage backdrop"
+                            >
+                              <img
+                                src={thumbUrl}
+                                alt={bg.name}
+                                className="w-12 h-7 rounded-sm border border-neutral-200 object-cover bg-white shrink-0"
+                              />
+                              <span className="text-[12px] font-medium text-neutral-900 truncate">
+                                {bg.name}
+                              </span>
+                              {(bg.qualityPreset ?? "standard") !== "standard" && (
+                                <span className="text-[9px] font-semibold uppercase tracking-wide px-1 py-0.5 rounded bg-neutral-100 text-neutral-600 border border-neutral-200 shrink-0">
+                                  {getAssetQualityPreset(bg.qualityPreset).shortLabel}
+                                </span>
+                              )}
+                            </button>
+                            <div className="flex items-center gap-0.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => onEditCustomAsset?.(bg.id)}
+                                title="Edit background"
+                                aria-label={`Edit ${bg.name}`}
+                                className="w-6 h-6 inline-flex items-center justify-center rounded-md text-neutral-500 hover:text-neutral-950 hover:bg-neutral-100 cursor-pointer"
+                              >
+                                <Pencil className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onDuplicateCustomAsset?.(bg.id)}
+                                title="Duplicate background"
+                                aria-label={`Duplicate ${bg.name}`}
+                                className="w-6 h-6 inline-flex items-center justify-center rounded-md text-neutral-500 hover:text-neutral-950 hover:bg-neutral-100 cursor-pointer"
+                              >
+                                <Copy className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onDeleteCustomAsset?.(bg.id)}
+                                title="Delete background"
+                                aria-label={`Delete ${bg.name}`}
+                                className="w-6 h-6 inline-flex items-center justify-center rounded-md text-neutral-400 hover:text-red-600 hover:bg-red-50 cursor-pointer"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
+
+                {/* Active Vector Background Quality Preset */}
+                {backdrop === "custom-asset" &&
+                  customBackdropAssetId &&
+                  onChangeCustomAssetQuality &&
+                  (() => {
+                    const activeBg = customAssets.find(
+                      (a) => a.id === customBackdropAssetId && a.kind === "background"
+                    );
+                    if (!activeBg) return null;
+                    const activeQ = activeBg.qualityPreset ?? "standard";
+                    const activeDims = getAssetRenderDimensions(activeBg);
+                    return (
+                      <div className="pt-2 border-t border-neutral-100 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-medium text-neutral-600">
+                            Quality
+                          </span>
+                          <span className="text-[10px] font-mono-num text-neutral-400">
+                            {activeDims.width}×{activeDims.height}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-4 gap-1">
+                          {ASSET_QUALITY_PRESETS.map((preset) => {
+                            const dims = getAssetRenderDimensions({
+                              kind: activeBg.kind,
+                              width: activeBg.width,
+                              height: activeBg.height,
+                              qualityPreset: preset.id,
+                            });
+                            return (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                onClick={() =>
+                                  onChangeCustomAssetQuality(activeBg.id, preset.id)
+                                }
+                                title={`${preset.label} (${dims.width}×${dims.height}) — ${preset.description}`}
+                                className={`h-6 rounded border text-[10px] font-medium cursor-pointer transition-colors ${
+                                  activeQ === preset.id
+                                    ? "bg-neutral-950 text-white border-neutral-950"
+                                    : "bg-white text-neutral-700 border-neutral-200 hover:border-neutral-400"
+                                }`}
+                              >
+                                {preset.shortLabel}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
+              </div>
+            )}
           </div>
 
-          {/* 4. Reference Video (prioritized for easy access while animating/remaking) */}
+          {/* 3b. Custom Vector Props */}
+          {onCreateCustomAsset && (
+            <>
+              <div className="h-px bg-neutral-200" />
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-[11px] font-semibold uppercase tracking-[0.04em] text-neutral-500">
+                    Vector Props
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => onCreateCustomAsset("prop")}
+                    className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-neutral-950 text-white text-[11px] font-medium hover:bg-neutral-800 cursor-pointer whitespace-nowrap"
+                  >
+                    <Plus className="w-3 h-3" />
+                    Draw Prop
+                  </button>
+                </div>
+
+                {/* Prop Library */}
+                {customAssets.filter((a) => a.kind === "prop").length === 0 ? (
+                  <p className="text-[11px] text-neutral-400 leading-relaxed">
+                    Draw vector props to place, scale, and re-edit across your frames.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-2 gap-2">
+                    {customAssets
+                      .filter((a) => a.kind === "prop")
+                      .map((asset) => {
+                        void assetThumbTick;
+                        const thumbUrl = getAssetThumbnailUrl(asset, 96);
+                        return (
+                          <div
+                            key={asset.id}
+                            className="rounded-md border border-neutral-200 bg-white p-1.5 flex flex-col gap-1.5 hover:border-neutral-400 transition-colors"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => onAddPropToStage?.(asset.id)}
+                              className="w-full aspect-square rounded bg-neutral-50 overflow-hidden flex items-center justify-center cursor-pointer"
+                              title={`Add "${asset.name}" to current frame`}
+                            >
+                              <img
+                                src={thumbUrl}
+                                alt={asset.name}
+                                className="w-full h-full object-contain p-1.5"
+                              />
+                            </button>
+                            <div className="flex items-center justify-between gap-1 px-0.5">
+                              <span className="text-[11px] font-medium text-neutral-800 truncate">
+                                {asset.name}
+                              </span>
+                              {(asset.qualityPreset ?? "standard") !== "standard" && (
+                                <span className="text-[9px] font-semibold uppercase tracking-wide px-1 py-0.5 rounded bg-neutral-100 text-neutral-600 border border-neutral-200 shrink-0">
+                                  {getAssetQualityPreset(asset.qualityPreset).shortLabel}
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => onAddPropToStage?.(asset.id)}
+                                className="flex-1 h-6 rounded-md bg-neutral-950 text-white text-[10px] font-medium hover:bg-neutral-800 cursor-pointer"
+                              >
+                                Add
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onEditCustomAsset?.(asset.id)}
+                                title="Re-edit prop vectors & textures"
+                                aria-label={`Edit ${asset.name}`}
+                                className="w-6 h-6 inline-flex items-center justify-center rounded-md border border-neutral-200 text-neutral-600 hover:border-neutral-950 cursor-pointer"
+                              >
+                                <Pencil className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onDuplicateCustomAsset?.(asset.id)}
+                                title="Duplicate prop"
+                                aria-label={`Duplicate ${asset.name}`}
+                                className="w-6 h-6 inline-flex items-center justify-center rounded-md border border-neutral-200 text-neutral-600 hover:border-neutral-950 cursor-pointer"
+                              >
+                                <Copy className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onDeleteCustomAsset?.(asset.id)}
+                                title="Delete prop"
+                                aria-label={`Delete ${asset.name}`}
+                                className="w-6 h-6 inline-flex items-center justify-center rounded-md border border-neutral-200 text-neutral-400 hover:text-red-600 hover:border-red-300 cursor-pointer"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
+
+                {/* Props placed on current frame */}
+                {frameProps.length > 0 && (
+                  <div className="space-y-1.5 pt-2">
+                    <div className="text-[11px] font-semibold text-neutral-500">
+                      On This Frame{" "}
+                      <span className="font-mono-num text-neutral-400">
+                        ({frameProps.length})
+                      </span>
+                    </div>
+                    <div className="space-y-1">
+                      {[...frameProps].reverse().map((prop, revIdx) => {
+                        const idx = frameProps.length - 1 - revIdx;
+                        const isSel = prop.id === selectedPropId;
+                        return (
+                          <div
+                            key={prop.id}
+                            className={`flex items-center gap-1.5 px-2 py-1.5 rounded-md border text-[12px] transition-colors ${
+                              isSel
+                                ? "bg-neutral-950 text-white border-neutral-950"
+                                : "bg-white text-neutral-800 border-neutral-200 hover:border-neutral-400"
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => onSelectProp?.(prop.id)}
+                              className="flex-1 min-w-0 text-left truncate font-medium cursor-pointer"
+                            >
+                              {prop.name}
+                            </button>
+                            <span
+                              className={`text-[10px] shrink-0 ${
+                                isSel ? "text-neutral-300" : "text-neutral-400"
+                              }`}
+                            >
+                              {prop.attachedTo
+                                ? prop.attachedTo.hand === "leftHand"
+                                  ? "L Hand"
+                                  : "R Hand"
+                                : prop.layer === "behind"
+                                ? "Behind"
+                                : "Front"}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={idx === frameProps.length - 1}
+                              onClick={() => onMovePropOrder?.(prop.id, 1)}
+                              aria-label="Bring prop forward"
+                              className="p-0.5 rounded opacity-70 hover:opacity-100 disabled:opacity-20 cursor-pointer"
+                            >
+                              <ArrowUp className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              onClick={() => onMovePropOrder?.(prop.id, -1)}
+                              aria-label="Send prop backward"
+                              className="p-0.5 rounded opacity-70 hover:opacity-100 disabled:opacity-20 cursor-pointer"
+                            >
+                              <ArrowDown className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDeleteProp?.(prop.id)}
+                              aria-label={`Remove ${prop.name}`}
+                              className="p-0.5 rounded opacity-70 hover:opacity-100 hover:text-red-400 cursor-pointer"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Selected Prop Transform / Scale Controls */}
+                    {(() => {
+                      const selProp = frameProps.find((p) => p.id === selectedPropId);
+                      if (!selProp || !onUpdateProp) return null;
+                      return (
+                        <div className="pt-2.5 mt-1 border-t border-neutral-100 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[12px] font-semibold text-neutral-900 truncate">
+                              {selProp.name}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => onEditCustomAsset?.(selProp.assetId)}
+                              className="inline-flex items-center gap-1 h-6 px-2 rounded-md border border-neutral-200 bg-white text-[11px] font-medium text-neutral-700 hover:border-neutral-950 cursor-pointer shrink-0"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              Re-edit
+                            </button>
+                          </div>
+                          {onChangeCustomAssetQuality &&
+                            (() => {
+                              const srcAsset = customAssets.find(
+                                (a) => a.id === selProp.assetId
+                              );
+                              if (!srcAsset) return null;
+                              const activeQ = srcAsset.qualityPreset ?? "standard";
+                              const activeDims = getAssetRenderDimensions(srcAsset);
+                              return (
+                                <div className="space-y-1">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[11px] font-medium text-neutral-600">
+                                      Quality
+                                    </span>
+                                    <span className="text-[10px] font-mono-num text-neutral-400">
+                                      {activeDims.width}×{activeDims.height}
+                                    </span>
+                                  </div>
+                                  <div className="grid grid-cols-4 gap-1">
+                                    {ASSET_QUALITY_PRESETS.map((preset) => {
+                                      const dims = getAssetRenderDimensions({
+                                        kind: srcAsset.kind,
+                                        width: srcAsset.width,
+                                        height: srcAsset.height,
+                                        qualityPreset: preset.id,
+                                      });
+                                      return (
+                                        <button
+                                          key={preset.id}
+                                          type="button"
+                                          onClick={() =>
+                                            onChangeCustomAssetQuality(
+                                              srcAsset.id,
+                                              preset.id
+                                            )
+                                          }
+                                          title={`${preset.label} (${dims.width}×${dims.height}) — ${preset.description}`}
+                                          className={`h-6 rounded border text-[10px] font-medium cursor-pointer transition-colors ${
+                                            activeQ === preset.id
+                                              ? "bg-neutral-950 text-white border-neutral-950"
+                                              : "bg-white text-neutral-700 border-neutral-200 hover:border-neutral-400"
+                                          }`}
+                                        >
+                                          {preset.shortLabel}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              );
+                            })()}
+                          <SliderRow
+                            label="Scale"
+                            value={Number(selProp.scale.toFixed(2))}
+                            min={0.05}
+                            max={4}
+                            step={0.05}
+                            suffix="x"
+                            onChange={(v) =>
+                              onUpdateProp(selProp.id, (p) => ({ ...p, scale: v }), false)
+                            }
+                          />
+                          <SliderRow
+                            label="Stretch X"
+                            value={Number((selProp.scaleX ?? 1).toFixed(2))}
+                            min={0.2}
+                            max={3}
+                            step={0.05}
+                            suffix="x"
+                            onChange={(v) =>
+                              onUpdateProp(selProp.id, (p) => ({ ...p, scaleX: v }), false)
+                            }
+                          />
+                          <SliderRow
+                            label="Stretch Y"
+                            value={Number((selProp.scaleY ?? 1).toFixed(2))}
+                            min={0.2}
+                            max={3}
+                            step={0.05}
+                            suffix="x"
+                            onChange={(v) =>
+                              onUpdateProp(selProp.id, (p) => ({ ...p, scaleY: v }), false)
+                            }
+                          />
+                          {/* Hold in Character Hand (like Chef's spatula) */}
+                          {characters.length > 0 && (
+                            <div className="p-2 rounded-md border border-neutral-200 bg-neutral-50/70 space-y-2">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[11px] font-semibold text-neutral-600">
+                                  Hold in Hand
+                                </span>
+                                {selProp.attachedTo && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const joints = computeStageCharacterJoints(
+                                        characters,
+                                        lighting
+                                      );
+                                      onUpdateProp(
+                                        selProp.id,
+                                        (p) => detachPropFromHand(p, characters, joints),
+                                        true,
+                                        "Release Prop"
+                                      );
+                                    }}
+                                    className="text-[10px] font-medium text-neutral-500 hover:text-neutral-950 cursor-pointer"
+                                  >
+                                    Release
+                                  </button>
+                                )}
+                              </div>
+                              <div className="grid grid-cols-3 gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (!selProp.attachedTo) return;
+                                    const joints = computeStageCharacterJoints(
+                                      characters,
+                                      lighting
+                                    );
+                                    onUpdateProp(
+                                      selProp.id,
+                                      (p) => detachPropFromHand(p, characters, joints),
+                                      true,
+                                      "Release Prop"
+                                    );
+                                  }}
+                                  className={`h-6 rounded border text-[10px] font-medium cursor-pointer ${
+                                    !selProp.attachedTo
+                                      ? "bg-neutral-950 text-white border-neutral-950"
+                                      : "bg-white text-neutral-700 border-neutral-200 hover:border-neutral-400"
+                                  }`}
+                                >
+                                  Free
+                                </button>
+                                {(["leftHand", "rightHand"] as const).map((hand) => {
+                                  const isActive = selProp.attachedTo?.hand === hand;
+                                  return (
+                                    <button
+                                      key={hand}
+                                      type="button"
+                                      onClick={() => {
+                                        const targetChar =
+                                          characters.find(
+                                            (c) =>
+                                              c.id ===
+                                              (selProp.attachedTo?.characterId ??
+                                                selectedCharacter?.id)
+                                          ) ?? characters[0];
+                                        if (!targetChar) return;
+                                        const joints = computeStageCharacterJoints(
+                                          characters,
+                                          lighting
+                                        );
+                                        const att = buildHandAttachment(
+                                          selProp,
+                                          targetChar,
+                                          hand,
+                                          joints,
+                                          selProp.attachedTo?.characterId !==
+                                            targetChar.id ||
+                                            !selProp.attachedTo
+                                        );
+                                        onUpdateProp(
+                                          selProp.id,
+                                          (p) => ({ ...p, attachedTo: att }),
+                                          true,
+                                          `Hold in ${
+                                            hand === "leftHand" ? "Left" : "Right"
+                                          } Hand`
+                                        );
+                                      }}
+                                      className={`h-6 rounded border text-[10px] font-medium cursor-pointer ${
+                                        isActive
+                                          ? "bg-neutral-950 text-white border-neutral-950"
+                                          : "bg-white text-neutral-700 border-neutral-200 hover:border-neutral-400"
+                                      }`}
+                                    >
+                                      {hand === "leftHand" ? "Left" : "Right"}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                              {selProp.attachedTo && (
+                                <div className="space-y-1.5 pt-0.5">
+                                  {characters.length > 1 && (
+                                    <select
+                                      value={selProp.attachedTo.characterId}
+                                      onChange={(e) => {
+                                        const nextChar = characters.find(
+                                          (c) => c.id === e.target.value
+                                        );
+                                        if (!nextChar || !selProp.attachedTo) return;
+                                        const joints = computeStageCharacterJoints(
+                                          characters,
+                                          lighting
+                                        );
+                                        const att = buildHandAttachment(
+                                          selProp,
+                                          nextChar,
+                                          selProp.attachedTo.hand,
+                                          joints,
+                                          true
+                                        );
+                                        onUpdateProp(
+                                          selProp.id,
+                                          (p) => ({ ...p, attachedTo: att }),
+                                          true,
+                                          "Change Prop Holder"
+                                        );
+                                      }}
+                                      className="w-full h-6 px-1.5 rounded border border-neutral-200 bg-white text-[11px] text-neutral-800"
+                                      aria-label="Character holding prop"
+                                    >
+                                      {characters.map((c) => (
+                                        <option key={c.id} value={c.id}>
+                                          {c.name}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  )}
+                                  <p className="text-[10px] text-neutral-400 leading-snug">
+                                    Drag prop on stage to adjust grip. Moves & rotates with hand.
+                                  </p>
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          <SliderRow
+                            label="Rotate"
+                            value={Math.round(
+                              selProp.attachedTo
+                                ? selProp.attachedTo.rotationOffset
+                                : selProp.rotation
+                            )}
+                            min={-180}
+                            max={180}
+                            suffix="°"
+                            onChange={(v) =>
+                              onUpdateProp(
+                                selProp.id,
+                                (p) =>
+                                  p.attachedTo
+                                    ? {
+                                        ...p,
+                                        attachedTo: {
+                                          ...p.attachedTo,
+                                          rotationOffset: v,
+                                        },
+                                      }
+                                    : { ...p, rotation: v },
+                                false
+                              )
+                            }
+                          />
+                          <SliderRow
+                            label="Opacity"
+                            value={Math.round((selProp.opacity ?? 1) * 100)}
+                            min={5}
+                            max={100}
+                            suffix="%"
+                            onChange={(v) =>
+                              onUpdateProp(
+                                selProp.id,
+                                (p) => ({ ...p, opacity: v / 100 }),
+                                false
+                              )
+                            }
+                          />
+                          <div className="grid grid-cols-2 gap-1">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onUpdateProp(
+                                  selProp.id,
+                                  (p) => ({ ...p, layer: "behind" }),
+                                  true,
+                                  "Prop Behind"
+                                )
+                              }
+                              className={`h-6 rounded border text-[10px] font-medium cursor-pointer ${
+                                selProp.layer === "behind"
+                                  ? "bg-neutral-950 text-white border-neutral-950"
+                                  : "bg-white text-neutral-700 border-neutral-200 hover:border-neutral-400"
+                              }`}
+                            >
+                              Behind Rig
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onUpdateProp(
+                                  selProp.id,
+                                  (p) => ({ ...p, layer: "front" }),
+                                  true,
+                                  "Prop In Front"
+                                )
+                              }
+                              className={`h-6 rounded border text-[10px] font-medium cursor-pointer ${
+                                selProp.layer === "front"
+                                  ? "bg-neutral-950 text-white border-neutral-950"
+                                  : "bg-white text-neutral-700 border-neutral-200 hover:border-neutral-400"
+                              }`}
+                            >
+                              In Front
+                            </button>
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onUpdateProp(
+                                  selProp.id,
+                                  (p) => ({ ...p, flipX: !p.flipX }),
+                                  true
+                                )
+                              }
+                              title="Flip horizontal"
+                              className={`flex-1 h-6 rounded border text-[10px] font-medium inline-flex items-center justify-center gap-1 cursor-pointer ${
+                                selProp.flipX
+                                  ? "bg-neutral-950 text-white border-neutral-950"
+                                  : "bg-white text-neutral-700 border-neutral-200"
+                              }`}
+                            >
+                              <FlipHorizontal2 className="w-3 h-3" />H
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onUpdateProp(
+                                  selProp.id,
+                                  (p) => ({ ...p, flipY: !p.flipY }),
+                                  true
+                                )
+                              }
+                              title="Flip vertical"
+                              className={`flex-1 h-6 rounded border text-[10px] font-medium inline-flex items-center justify-center gap-1 cursor-pointer ${
+                                selProp.flipY
+                                  ? "bg-neutral-950 text-white border-neutral-950"
+                                  : "bg-white text-neutral-700 border-neutral-200"
+                              }`}
+                            >
+                              <FlipVertical2 className="w-3 h-3" />V
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onUpdateProp(
+                                  selProp.id,
+                                  (p) => ({ ...p, showShadow: !p.showShadow }),
+                                  true
+                                )
+                              }
+                              title="Toggle paper drop shadow"
+                              className={`flex-1 h-6 rounded border text-[10px] font-medium cursor-pointer ${
+                                selProp.showShadow
+                                  ? "bg-neutral-950 text-white border-neutral-950"
+                                  : "bg-white text-neutral-700 border-neutral-200"
+                              }`}
+                            >
+                              Shadow
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onUpdateProp(
+                                  selProp.id,
+                                  (p) => ({ ...p, locked: !p.locked }),
+                                  true
+                                )
+                              }
+                              title={selProp.locked ? "Unlock prop" : "Lock prop"}
+                              className={`w-6 h-6 rounded border inline-flex items-center justify-center cursor-pointer ${
+                                selProp.locked
+                                  ? "bg-neutral-950 text-white border-neutral-950"
+                                  : "bg-white text-neutral-700 border-neutral-200"
+                              }`}
+                            >
+                              {selProp.locked ? (
+                                <Lock className="w-3 h-3" />
+                              ) : (
+                                <Unlock className="w-3 h-3" />
+                              )}
+                            </button>
+                          </div>
+                          <div className="grid grid-cols-2 gap-1">
+                            <button
+                              type="button"
+                              onClick={() => onApplyPropToAllFrames?.(selProp.id)}
+                              className="h-6 rounded border border-neutral-200 bg-white text-[10px] font-medium text-neutral-700 hover:border-neutral-950 cursor-pointer"
+                            >
+                              Copy to All Frames
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDuplicateProp?.(selProp.id)}
+                              className="h-6 rounded border border-neutral-200 bg-white text-[10px] font-medium text-neutral-700 hover:border-neutral-950 cursor-pointer"
+                            >
+                              Duplicate
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+
+          {/* 4. Reference Video */}
           {onUploadReferenceVideo && refVideoSettings && onChangeRefVideoSettings && (
             <>
-              <div className="h-px bg-neutral-100" />
-              <div className="space-y-2">
+              <div className="h-px bg-neutral-200" />
+              <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-1.5">
                     <Film className="w-3.5 h-3.5 text-neutral-600" />
-                    <h2 className="text-[11px] font-semibold text-neutral-500">
+                    <h2 className="text-[11px] font-semibold uppercase tracking-[0.04em] text-neutral-500">
                       Reference Video
                     </h2>
                   </div>
@@ -3396,7 +4720,7 @@ export function PartInspector({
                                 value={trim.start}
                                 min={0}
                                 max={Math.max(0, Number((maxDur - 0.1).toFixed(2)))}
-                                step={0.05}
+                                step={0.01}
                                 suffix="s"
                                 onChange={(v) => {
                                   const nextStart = Math.max(0, Math.min(maxDur - 0.1, v));
@@ -3412,7 +4736,7 @@ export function PartInspector({
                                 value={trim.end}
                                 min={Math.min(maxDur, Number((trim.start + 0.1).toFixed(2)))}
                                 max={Number(maxDur.toFixed(2))}
-                                step={0.05}
+                                step={0.01}
                                 suffix="s"
                                 onChange={(v) => {
                                   const nextEnd = Math.min(maxDur, Math.max(trim.start + 0.1, v));
@@ -3459,7 +4783,7 @@ export function PartInspector({
                             value={refVideoSettings.offsetSec}
                             min={-10}
                             max={10}
-                            step={0.05}
+                            step={0.01}
                             suffix="s"
                             onChange={(v) =>
                               onChangeRefVideoSettings({ offsetSec: Number(v.toFixed(2)) })
@@ -3510,14 +4834,14 @@ export function PartInspector({
             </>
           )}
 
-          <div className="h-px bg-neutral-100" />
+          <div className="h-px bg-neutral-200" />
 
           {/* Camera Keyframe Section */}
           <div className="space-y-2">
             <button
               type="button"
               onClick={() => setShowCameraSection((v) => !v)}
-              className="w-full flex items-center justify-between text-[11px] font-semibold text-neutral-600 hover:text-neutral-950 cursor-pointer"
+              className="w-full flex items-center justify-between text-[11px] font-semibold uppercase tracking-[0.04em] text-neutral-500 hover:text-neutral-950 cursor-pointer"
             >
               <span className="inline-flex items-center gap-1.5">
                 <Camera className="w-3.5 h-3.5" />
@@ -3592,14 +4916,14 @@ export function PartInspector({
             )}
           </div>
 
-          <div className="h-px bg-neutral-100" />
+          <div className="h-px bg-neutral-200" />
 
           {/* 5. Lighting & Shadows (presets upfront, fine-tuning neatly collapsible) */}
           <div className="space-y-2.5">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-1.5">
                 <Sun className="w-3.5 h-3.5 text-neutral-600" />
-                <h2 className="text-[11px] font-semibold text-neutral-500">
+                <h2 className="text-[11px] font-semibold uppercase tracking-[0.04em] text-neutral-500">
                   Lighting &amp; Shadows
                 </h2>
               </div>
@@ -3632,12 +4956,67 @@ export function PartInspector({
               })}
             </div>
 
-            <div className="rounded-md bg-neutral-50 border border-neutral-200 divide-y divide-neutral-200/80 overflow-hidden">
+            {onApplyShadowsAll && (
+              <div className="pt-2.5 border-t border-neutral-100 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-neutral-700">
+                    Character Shadows
+                  </span>
+                  {shadowStatus && (
+                    <span className="font-mono-num text-[10px] text-neutral-500">
+                      {shadowStatus.totalCount === 0
+                        ? "No rigs"
+                        : shadowStatus.onCount === 0
+                        ? "Off"
+                        : shadowStatus.onCount === shadowStatus.totalCount
+                        ? `On (${shadowStatus.onCount}/${shadowStatus.totalCount})`
+                        : `Mixed (${shadowStatus.onCount}/${shadowStatus.totalCount})`}
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onApplyShadowsAll({ type: "on" })}
+                    className={`py-1.5 px-2 rounded-md text-[11px] font-medium border cursor-pointer transition-colors ${
+                      shadowStatus &&
+                      shadowStatus.totalCount > 0 &&
+                      shadowStatus.onCount === shadowStatus.totalCount &&
+                      shadowStatus.lightingVisible
+                        ? "bg-neutral-950 text-white border-neutral-950"
+                        : "bg-white text-neutral-800 border-neutral-200 hover:border-neutral-950"
+                    }`}
+                    title="Turn shadows ON for every character on every frame"
+                  >
+                    On (All Frames)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onApplyShadowsAll({ type: "off" })}
+                    className={`py-1.5 px-2 rounded-md text-[11px] font-medium border cursor-pointer transition-colors ${
+                      shadowStatus && shadowStatus.onCount === 0
+                        ? "bg-neutral-950 text-white border-neutral-950"
+                        : "bg-white text-neutral-800 border-neutral-200 hover:border-neutral-950"
+                    }`}
+                    title="Turn shadows OFF for every character on every frame"
+                  >
+                    Off (All Frames)
+                  </button>
+                </div>
+                {shadowStatus && shadowStatus.onCount > 0 && !shadowStatus.lightingVisible && (
+                  <p className="text-[10px] text-neutral-600 leading-snug">
+                    Shadow opacity is currently 0%. Click <strong>On (All Frames)</strong> or adjust Shadow Opacity below.
+                  </p>
+                )}
+              </div>
+            )}
+
+            <div className="border-y border-neutral-200 divide-y divide-neutral-200">
               <div>
                 <button
                   type="button"
                   onClick={() => setShowLightingTone((v) => !v)}
-                  className="w-full flex items-center justify-between px-2.5 py-2 text-[11px] font-semibold text-neutral-700 hover:text-neutral-950 hover:bg-neutral-100/70 transition-colors duration-150 cursor-pointer"
+                  className="w-full flex items-center justify-between py-2 text-[11px] font-semibold text-neutral-700 hover:text-neutral-950 transition-colors duration-150 cursor-pointer"
                 >
                   <span>Tone &amp; Color</span>
                   {showLightingTone ? (
@@ -3647,7 +5026,7 @@ export function PartInspector({
                   )}
                 </button>
                 {showLightingTone && (
-                  <div className="px-2.5 pb-2.5 pt-1 space-y-2">
+                  <div className="pb-3 pt-1 space-y-2">
                     <SliderRow
                       label="Exposure"
                       value={lighting.exposure ?? 0}
@@ -3748,7 +5127,7 @@ export function PartInspector({
                 <button
                   type="button"
                   onClick={() => setShowLightingShadow((v) => !v)}
-                  className="w-full flex items-center justify-between px-2.5 py-2 text-[11px] font-semibold text-neutral-700 hover:text-neutral-950 hover:bg-neutral-100/70 transition-colors duration-150 cursor-pointer"
+                  className="w-full flex items-center justify-between py-2 text-[11px] font-semibold text-neutral-700 hover:text-neutral-950 transition-colors duration-150 cursor-pointer"
                 >
                   <span>Direction &amp; Shadow</span>
                   {showLightingShadow ? (
@@ -3758,7 +5137,7 @@ export function PartInspector({
                   )}
                 </button>
                 {showLightingShadow && (
-                  <div className="px-2.5 pb-2.5 pt-1 space-y-2">
+                  <div className="pb-3 pt-1 space-y-2">
                     <SliderRow
                       label="Angle"
                       value={lighting.angleDeg}
@@ -3828,7 +5207,7 @@ export function PartInspector({
                   <button
                     type="button"
                     onClick={() => setShowShadowParts((v) => !v)}
-                    className="w-full flex items-center justify-between px-2.5 py-2 text-[11px] font-semibold text-neutral-700 hover:text-neutral-950 hover:bg-neutral-100/70 transition-colors duration-150 cursor-pointer"
+                    className="w-full flex items-center justify-between py-2 text-[11px] font-semibold text-neutral-700 hover:text-neutral-950 transition-colors duration-150 cursor-pointer"
                   >
                     <span>Shadow Parts</span>
                     {showShadowParts ? (
@@ -3838,22 +5217,50 @@ export function PartInspector({
                     )}
                   </button>
                   {showShadowParts && (
-                    <div className="px-2.5 pb-2.5 pt-1 space-y-2">
-                      <div className="flex items-center justify-end gap-1">
-                        <button
-                          type="button"
-                          onClick={() => setAllShadowParts(true)}
-                          className="px-2 py-0.5 rounded text-[11px] font-medium bg-neutral-950 text-white cursor-pointer"
-                        >
-                          All
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setAllShadowParts(false)}
-                          className="px-2 py-0.5 rounded text-[11px] font-medium bg-white text-neutral-600 border border-neutral-200 cursor-pointer"
-                        >
-                          None
-                        </button>
+                    <div className="pb-3 pt-1 space-y-2">
+                      <div className="flex items-center justify-between gap-1.5">
+                        <div className="grid grid-cols-2 gap-0.5 p-0.5 rounded bg-neutral-200/70 border border-neutral-200">
+                          <button
+                            type="button"
+                            onClick={() => setShadowPartsScope("all")}
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-medium cursor-pointer ${
+                              shadowPartsScope === "all"
+                                ? "bg-neutral-950 text-white"
+                                : "text-neutral-600 hover:text-neutral-950"
+                            }`}
+                          >
+                            All Frames
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setShadowPartsScope("current")}
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-medium cursor-pointer ${
+                              shadowPartsScope === "current"
+                                ? "bg-neutral-950 text-white"
+                                : "text-neutral-600 hover:text-neutral-950"
+                            }`}
+                          >
+                            This Frame
+                          </button>
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={resetShadowPartsToDefault}
+                            className="px-2 py-0.5 rounded text-[10px] font-medium bg-white text-neutral-700 border border-neutral-200 hover:border-neutral-950 cursor-pointer"
+                            title="Use clean default body & limb shadows (no face drop shadows)"
+                          >
+                            Default
+                          </button>
+                          <button
+                            type="button"
+                            onClick={clearShadowParts}
+                            className="px-2 py-0.5 rounded text-[10px] font-medium bg-white text-neutral-600 border border-neutral-200 hover:border-neutral-950 cursor-pointer"
+                            title="Turn shadows off"
+                          >
+                            Off
+                          </button>
+                        </div>
                       </div>
                       <div className="grid grid-cols-3 gap-1">
                         {SHADOW_PART_LIST.map((sp) => {
@@ -3877,6 +5284,15 @@ export function PartInspector({
                           );
                         })}
                       </div>
+                      {shadowPartsScope === "current" && onApplyShadowsAll && (
+                        <button
+                          type="button"
+                          onClick={() => onApplyShadowsAll({ type: "copyCurrentParts" })}
+                          className="w-full py-1 rounded text-[10px] font-medium bg-white text-neutral-700 border border-neutral-200 hover:border-neutral-950 cursor-pointer"
+                        >
+                          Copy This Setup to All Characters &amp; Frames
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>

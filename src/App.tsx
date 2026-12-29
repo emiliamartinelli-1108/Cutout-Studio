@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
+import { AssetEditorModal } from "./components/AssetEditorModal";
 import { AutoAnimateModal } from "./components/AutoAnimateModal";
 import { ExportModal } from "./components/ExportModal";
 import { PartInspector } from "./components/PartInspector";
@@ -27,13 +28,14 @@ import {
   createCustomPosePreset,
   getPosePartTransform,
   loadCustomPosePresets,
+  type MultiFramePartShiftOptions,
+  offsetCharacterPartsAcrossFrames,
   saveCustomPosePresets,
   setPosePartTransform,
 } from "./engine/poseActions";
 import { spriteAtlas } from "./engine/spriteAtlas";
 import { renderFrameToCanvas, triggerBlobDownload } from "./engine/exporter";
 import {
-  computeAutoLipSyncMouths,
   computeWaveformPeaks,
   decodeAudioFromArrayBuffer,
   decodeAudioFromDataUrl,
@@ -42,6 +44,15 @@ import {
   playScrubSnippet,
 } from "./engine/audioEngine";
 import { exportProjectZipBundle, importProjectZipBundle } from "./engine/bundleStorage";
+import {
+  createBlankCustomAsset,
+  createPropInstanceFromAsset,
+  duplicateCustomAsset,
+  invalidateAssetCache,
+  loadCustomAssetsLibrary,
+  mergeCustomAssets,
+  saveCustomAssetsLibrary,
+} from "./engine/customAssets";
 import {
   findMediaByName,
   loadMediaFile,
@@ -57,6 +68,7 @@ import { KENNY_FRONT_REF, KENNY_RIG_UNIT } from "./engine/kennyRig";
 import { CHEF_FRONT_REF, CHEF_RIG_UNIT } from "./engine/chefRig";
 import {
   type AnimationFrame,
+  type AssetQualityPresetId,
   type AudioTrackData,
   type BackdropId,
   type BackdropTransform,
@@ -65,11 +77,16 @@ import {
   type CharacterId,
   type CharacterInstance,
   type CharacterPose,
+  type CustomAsset,
+  type CustomAssetKind,
   type CustomPosePreset,
+  getAssetQualityPreset,
+  getAssetRenderDimensions,
   DEFAULT_BACKDROP_TRANSFORM,
   DEFAULT_CAMERA,
   DEFAULT_LIGHTING,
   DEFAULT_REF_VIDEO_SETTINGS,
+  DEFAULT_SHADOW_PARTS,
   type EasingId,
   LIGHTING_PRESETS,
   type LightingSettings,
@@ -77,11 +94,15 @@ import {
   type OnionSkinSettings,
   OUTLINE_REFS,
   type OutlineRefId,
+  PART_LABELS,
   type PartId,
   type PartTransform,
+  type PlaybackClockState,
+  type PropInstance,
   type ReferenceVideoSettings,
   resolveMediaTrim,
   type RigMode,
+  type ShadowPartId,
   STAGE_HEIGHT,
   STAGE_WIDTH,
   type StudioProject,
@@ -137,7 +158,14 @@ function loadPanelLayout(): PanelLayout {
 }
 
 function sanitizeBackdrop(id: unknown): BackdropId {
-  if (id === "paper-white" || id === "green-screen" || id === "custom") return id;
+  if (
+    id === "paper-white" ||
+    id === "green-screen" ||
+    id === "custom" ||
+    id === "custom-asset"
+  ) {
+    return id;
+  }
   return "paper-white";
 }
 
@@ -176,6 +204,8 @@ function loadSavedProject(): StudioProject {
     return {
       ...parsed,
       backdrop: sanitizeBackdrop(parsed.backdrop),
+      customBackdropAssetId: parsed.customBackdropAssetId ?? null,
+      customAssets: mergeCustomAssets(loadCustomAssetsLibrary(), parsed.customAssets),
       customBackdropTransform: {
         ...DEFAULT_BACKDROP_TRANSFORM,
         ...(parsed.customBackdropTransform ?? {}),
@@ -225,6 +255,15 @@ export default function App() {
   const [copiedPose, setCopiedPose] = useState<CharacterPose | null>(null);
   const [copiedPart, setCopiedPart] = useState<PartTransform | null>(null);
   const [customPresets, setCustomPresets] = useState<CustomPosePreset[]>(() => loadCustomPosePresets());
+  const [customAssets, setCustomAssets] = useState<CustomAsset[]>(() =>
+    mergeCustomAssets(loadCustomAssetsLibrary(), initialProject.customAssets)
+  );
+  const [selectedPropId, setSelectedPropId] = useState<string | null>(null);
+  const [assetEditor, setAssetEditor] = useState<{
+    open: boolean;
+    asset: CustomAsset | null;
+    isNew: boolean;
+  }>({ open: false, asset: null, isNew: false });
   const [audioScrubEnabled, setAudioScrubEnabled] = useState(true);
   const [customBackdropImage, setCustomBackdropImage] =
     useState<HTMLImageElement | null>(null);
@@ -260,6 +299,14 @@ export default function App() {
   refVideoMetaRef.current = project.referenceVideo ?? null;
   const refVideoSettingsRef = useRef(refVideoSettings);
   refVideoSettingsRef.current = refVideoSettings;
+  const playbackClockRef = useRef<PlaybackClockState>({
+    active: false,
+    animSec: 0,
+    startAnimSec: 0,
+    perfAnchorMs: 0,
+    audioStartCtxSec: null,
+    usesAudioClock: false,
+  });
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -358,6 +405,11 @@ export default function App() {
     }
   }, [layout]);
 
+  // Persist custom vector assets library separately so assets stay available across projects
+  useEffect(() => {
+    saveCustomAssetsLibrary(customAssets);
+  }, [customAssets]);
+
   // Keep selectedCharacterId valid when changing frames
   const currentFrame = project.frames[currentFrameIndex] ?? project.frames[0];
   useEffect(() => {
@@ -365,7 +417,13 @@ export default function App() {
     if (!currentFrame.characters.some((c) => c.id === selectedCharacterId)) {
       setSelectedCharacterId(currentFrame.characters[0]?.id ?? null);
     }
-  }, [currentFrame, selectedCharacterId]);
+    if (
+      selectedPropId &&
+      !(currentFrame.props ?? []).some((p) => p.id === selectedPropId)
+    ) {
+      setSelectedPropId(null);
+    }
+  }, [currentFrame, selectedCharacterId, selectedPropId]);
 
   const selectedCharacter =
     currentFrame?.characters.find((c) => c.id === selectedCharacterId) ??
@@ -498,9 +556,10 @@ export default function App() {
     };
   }, [stopAudioSource]);
 
-  // Frame-accurate rAF playback clock (locks to AudioContext clock when audio is playing)
+  // Frame-accurate rAF playback clock (awaits AudioContext resume so audio, video reference & frames start locked)
   useEffect(() => {
     if (!isPlaying || project.frames.length === 0) {
+      playbackClockRef.current.active = false;
       stopAudioSource();
       return;
     }
@@ -517,60 +576,124 @@ export default function App() {
     let lastIdx = Math.min(currentFrameIndexRef.current, project.frames.length - 1);
     let startAnimSec = frameStarts[lastIdx] ?? 0;
     let perfStartMs = performance.now();
-    let audioStartSec = startSyncedAudio(lastIdx);
-
+    let audioStartSec: number | null = null;
+    let usesAudioClock = false;
     let rafId = 0;
-    const tick = () => {
-      let elapsedSec: number;
-      if (audioStartSec !== null && audioSourceRef.current) {
-        const ctx = getAudioContext();
-        if (ctx.state === "running") {
-          elapsedSec = Math.max(0, ctx.currentTime - audioStartSec);
+    let cancelled = false;
+
+    const beginSyncedLoop = () => {
+      if (cancelled) return;
+      audioStartSec = startSyncedAudio(lastIdx);
+      perfStartMs = performance.now();
+      const ctx = audioStartSec !== null ? getAudioContext() : null;
+      usesAudioClock = Boolean(
+        audioStartSec !== null && audioSourceRef.current && ctx?.state === "running"
+      );
+      playbackClockRef.current = {
+        active: true,
+        animSec: startAnimSec,
+        startAnimSec,
+        perfAnchorMs: perfStartMs,
+        audioStartCtxSec: audioStartSec,
+        usesAudioClock,
+      };
+
+      const tick = () => {
+        if (cancelled) return;
+        let elapsedSec: number;
+        if (audioStartSec !== null && audioSourceRef.current) {
+          const actx = getAudioContext();
+          if (actx.state === "running") {
+            elapsedSec = Math.max(0, actx.currentTime - audioStartSec);
+            usesAudioClock = true;
+          } else {
+            elapsedSec = Math.max(0, (performance.now() - perfStartMs) / 1000);
+            usesAudioClock = false;
+          }
         } else {
           elapsedSec = Math.max(0, (performance.now() - perfStartMs) / 1000);
+          usesAudioClock = false;
         }
-      } else {
-        elapsedSec = Math.max(0, (performance.now() - perfStartMs) / 1000);
-      }
 
-      let targetSec = startAnimSec + elapsedSec;
-      if (targetSec >= totalSec) {
-        if (loop) {
-          startAnimSec = 0;
-          perfStartMs = performance.now();
-          audioStartSec = startSyncedAudio(0);
-          targetSec = 0;
+        let targetSec = startAnimSec + elapsedSec;
+        if (targetSec >= totalSec) {
+          if (loop) {
+            startAnimSec = 0;
+            perfStartMs = performance.now();
+            audioStartSec = startSyncedAudio(0);
+            const rctx = audioStartSec !== null ? getAudioContext() : null;
+            usesAudioClock = Boolean(
+              audioStartSec !== null && audioSourceRef.current && rctx?.state === "running"
+            );
+            targetSec = 0;
+            playbackClockRef.current = {
+              active: true,
+              animSec: 0,
+              startAnimSec: 0,
+              perfAnchorMs: perfStartMs,
+              audioStartCtxSec: audioStartSec,
+              usesAudioClock,
+            };
+          } else {
+            playbackClockRef.current.active = false;
+            stopAudioSource();
+            setIsPlaying(false);
+            return;
+          }
         } else {
-          stopAudioSource();
-          setIsPlaying(false);
-          return;
+          playbackClockRef.current.animSec = targetSec;
+          playbackClockRef.current.startAnimSec = startAnimSec;
+          playbackClockRef.current.perfAnchorMs = perfStartMs;
+          playbackClockRef.current.audioStartCtxSec = audioStartSec;
+          playbackClockRef.current.usesAudioClock = usesAudioClock;
         }
-      }
 
-      // Map continuous elapsed time to exact frame index respecting hold multipliers
-      let nextIdx = 0;
-      for (let i = 0; i < frameStarts.length; i++) {
-        if (targetSec >= frameStarts[i]) nextIdx = i;
-        else break;
-      }
+        // Map continuous elapsed time to exact frame index respecting hold multipliers
+        let nextIdx = 0;
+        for (let i = 0; i < frameStarts.length; i++) {
+          if (targetSec >= frameStarts[i]) nextIdx = i;
+          else break;
+        }
 
-      if (nextIdx !== lastIdx) {
-        lastIdx = nextIdx;
-        setCurrentFrameIndex(nextIdx);
-      }
+        if (nextIdx !== lastIdx) {
+          lastIdx = nextIdx;
+          setCurrentFrameIndex(nextIdx);
+        }
+
+        rafId = window.requestAnimationFrame(tick);
+      };
 
       rafId = window.requestAnimationFrame(tick);
     };
 
-    rafId = window.requestAnimationFrame(tick);
+    const audioMeta = audioMetaRef.current;
+    if (audioMeta && audioBuffer) {
+      const ctx = getAudioContext();
+      if (ctx.state === "suspended") {
+        void ctx
+          .resume()
+          .catch(() => {})
+          .finally(() => {
+            if (!cancelled) beginSyncedLoop();
+          });
+      } else {
+        beginSyncedLoop();
+      }
+    } else {
+      beginSyncedLoop();
+    }
+
     const audioSyncKey = `${project.audio?.offsetSec ?? 0}|${project.audio?.trimStartSec ?? 0}|${project.audio?.trimEndSec ?? 0}`;
     void audioSyncKey;
     return () => {
+      cancelled = true;
+      playbackClockRef.current.active = false;
       window.cancelAnimationFrame(rafId);
       stopAudioSource();
     };
   }, [
     isPlaying,
+    audioBuffer,
     project.frames,
     project.fps,
     project.audio?.offsetSec,
@@ -735,6 +858,7 @@ export default function App() {
           id: uid("frm"),
           durationMultiplier: 1,
           camera: interpolateCamera(a.camera, b.camera, easedT),
+          props: a.props ? a.props.map((p) => ({ ...p })) : undefined,
           characters: a.characters.map((ca) => {
             const cb = b.characters.find((x) => x.id === ca.id);
             return {
@@ -906,6 +1030,74 @@ export default function App() {
     [commitHistory, copiedPart, currentFrameIndex, selectedCharacter, selectedFrameIndices, selectedPart, showToast]
   );
 
+  const handleOffsetPartsAcrossFrames = useCallback(
+    (
+      parts: PartId[],
+      scope: "all" | "selected" | "fromCurrent",
+      options: MultiFramePartShiftOptions
+    ) => {
+      if (!selectedCharacter || parts.length === 0) return;
+      if (selectedCharacter.locked) {
+        showToast(`${selectedCharacter.name} is locked`);
+        return;
+      }
+      const targetIndices =
+        scope === "all"
+          ? project.frames.map((_, i) => i)
+          : scope === "fromCurrent"
+          ? project.frames.map((_, i) => i).filter((i) => i >= currentFrameIndex)
+          : selectedFrameIndices.length > 0
+          ? [...selectedFrameIndices].sort((a, b) => a - b)
+          : [currentFrameIndex];
+
+      if (targetIndices.length === 0) return;
+      const partLabel =
+        parts.length === 1
+          ? PART_LABELS[parts[0]]
+          : parts.length === 2 && parts.includes("leftHand") && parts.includes("rightHand")
+          ? "Both Hands"
+          : parts.length === 2 && parts.includes("leftArm") && parts.includes("rightArm")
+          ? "Both Arms"
+          : `${parts.length} parts`;
+
+      const dirBits: string[] = [];
+      if (options.mode === "gradual") {
+        dirBits.push("gradual");
+      } else {
+        if (Math.abs(options.dy) > 1e-4) {
+          dirBits.push(options.dy < 0 ? `up ${Math.abs(options.dy)}px` : `down ${options.dy}px`);
+        }
+        if (Math.abs(options.dx) > 1e-4) {
+          dirBits.push(options.dx < 0 ? `left ${Math.abs(options.dx)}px` : `right ${options.dx}px`);
+        }
+        if (options.dRot && Math.abs(options.dRot) > 1e-4) {
+          dirBits.push(`rot ${options.dRot > 0 ? "+" : ""}${options.dRot}°`);
+        }
+      }
+      const actionSummary = `Shift ${partLabel}${dirBits.length ? ` ${dirBits.join(", ")}` : ""} (${targetIndices.length}f)`;
+      commitHistory(actionSummary);
+      setProject((prev) => ({
+        ...prev,
+        frames: offsetCharacterPartsAcrossFrames(
+          prev.frames,
+          selectedCharacter.id,
+          targetIndices,
+          parts,
+          options
+        ),
+      }));
+      showToast(actionSummary);
+    },
+    [
+      commitHistory,
+      currentFrameIndex,
+      project.frames,
+      selectedCharacter,
+      selectedFrameIndices,
+      showToast,
+    ]
+  );
+
   const handleSaveCustomPreset = useCallback(
     (name: string, scope: "pose" | "face") => {
       if (!selectedCharacter) return;
@@ -965,44 +1157,159 @@ export default function App() {
     [commitHistory, project.frames, selectedCharacter, selectedFrameIndices, showToast]
   );
 
-  // Auto Lip-Sync Assist
-  const handleAutoLipSync = useCallback(() => {
-    if (!audioBuffer || !project.audio || !selectedCharacter) {
-      showToast("Add audio and select a character first");
-      return;
+  const shadowStatus = useMemo(() => {
+    let totalCount = 0;
+    let onCount = 0;
+    for (const f of project.frames) {
+      for (const ch of f.characters) {
+        totalCount++;
+        if (ch.pose.showPaperShadow) onCount++;
+      }
     }
-    commitHistory("Auto Lip-Sync");
-    const mouths = computeAutoLipSyncMouths(
-      audioBuffer,
-      project.frames.map((f) => f.durationMultiplier),
-      project.fps,
-      project.audio.offsetSec,
-      project.audio.trimStartSec ?? 0,
-      project.audio.trimEndSec
-    );
-    setProject((prev) => ({
-      ...prev,
-      frames: prev.frames.map((f, idx) => ({
-        ...f,
-        characters: f.characters.map((ch) =>
-          ch.id === selectedCharacter.id
-            ? {
+    const l = project.lighting ?? DEFAULT_LIGHTING;
+    const lightingVisible =
+      l.shadowOpacity > 0.005 && (l.shadowDistance > 0 || l.shadowBlur > 0);
+    return { onCount, totalCount, lightingVisible };
+  }, [project.frames, project.lighting]);
+
+  const hasAnyEnabledShadowPart = (parts?: Partial<Record<ShadowPartId, boolean>>): boolean => {
+    const merged = { ...DEFAULT_SHADOW_PARTS, ...(parts ?? {}) };
+    return (Object.keys(merged) as ShadowPartId[]).some((k) => Boolean(merged[k]));
+  };
+
+  const ensureVisibleShadowLighting = (l: LightingSettings | undefined): LightingSettings => {
+    const base = { ...DEFAULT_LIGHTING, ...(l ?? {}) };
+    const invisible =
+      base.shadowOpacity <= 0.005 || (base.shadowDistance <= 0 && base.shadowBlur <= 0);
+    if (!invisible) return l ?? base;
+    return {
+      ...base,
+      presetId: "custom",
+      shadowDistance: base.shadowDistance > 0 ? base.shadowDistance : DEFAULT_LIGHTING.shadowDistance,
+      shadowBlur: base.shadowBlur > 0 ? base.shadowBlur : DEFAULT_LIGHTING.shadowBlur,
+      shadowOpacity: base.shadowOpacity > 0.005 ? base.shadowOpacity : DEFAULT_LIGHTING.shadowOpacity,
+    };
+  };
+
+  const handleApplyShadowsAll = useCallback(
+    (
+      action:
+        | { type: "on" }
+        | { type: "off" }
+        | { type: "defaultParts" }
+        | { type: "togglePart"; part: ShadowPartId; value: boolean }
+        | { type: "copyCurrentParts" }
+    ) => {
+      const frameCount = project.frames.length;
+      if (action.type === "copyCurrentParts" && !selectedCharacter) return;
+
+      const label =
+        action.type === "on"
+          ? "Shadows On (All)"
+          : action.type === "off"
+          ? "Shadows Off (All)"
+          : action.type === "defaultParts"
+          ? "Reset Shadow Parts (All)"
+          : action.type === "togglePart"
+          ? `Shadow ${action.part} (All)`
+          : "Copy Shadow Parts (All)";
+      commitHistory(label);
+
+      const copiedParts = selectedCharacter
+        ? { ...DEFAULT_SHADOW_PARTS, ...(selectedCharacter.pose.shadowParts ?? {}) }
+        : { ...DEFAULT_SHADOW_PARTS };
+
+      const needsVisibleLighting =
+        action.type === "on" ||
+        action.type === "defaultParts" ||
+        (action.type === "togglePart" && action.value) ||
+        (action.type === "copyCurrentParts" && hasAnyEnabledShadowPart(copiedParts));
+      const bumpedLighting = needsVisibleLighting && !shadowStatus.lightingVisible;
+
+      setProject((prev) => {
+        const currentLighting = prev.lighting ?? DEFAULT_LIGHTING;
+        const nextLighting = needsVisibleLighting
+          ? ensureVisibleShadowLighting(currentLighting)
+          : currentLighting;
+
+        return {
+          ...prev,
+          lighting: nextLighting,
+          frames: prev.frames.map((frame) => ({
+            ...frame,
+            characters: frame.characters.map((ch) => {
+              if (action.type === "on") {
+                const existing = ch.pose.shadowParts;
+                const nextParts =
+                  existing && hasAnyEnabledShadowPart(existing)
+                    ? { ...DEFAULT_SHADOW_PARTS, ...existing }
+                    : { ...DEFAULT_SHADOW_PARTS };
+                return {
+                  ...ch,
+                  pose: {
+                    ...ch.pose,
+                    showPaperShadow: true,
+                    shadowParts: nextParts,
+                  },
+                };
+              }
+              if (action.type === "off") {
+                return {
+                  ...ch,
+                  pose: { ...ch.pose, showPaperShadow: false },
+                };
+              }
+              if (action.type === "defaultParts") {
+                return {
+                  ...ch,
+                  pose: {
+                    ...ch.pose,
+                    showPaperShadow: true,
+                    shadowParts: { ...DEFAULT_SHADOW_PARTS },
+                  },
+                };
+              }
+              if (action.type === "togglePart") {
+                const nextParts = {
+                  ...DEFAULT_SHADOW_PARTS,
+                  ...(ch.pose.shadowParts ?? {}),
+                  [action.part]: action.value,
+                };
+                return {
+                  ...ch,
+                  pose: {
+                    ...ch.pose,
+                    showPaperShadow: hasAnyEnabledShadowPart(nextParts),
+                    shadowParts: nextParts,
+                  },
+                };
+              }
+              return {
                 ...ch,
                 pose: {
                   ...ch.pose,
-                  mouth: {
-                    ...ch.pose.mouth,
-                    enabled: true,
-                    spriteIndex: mouths[idx] ?? 31,
-                  },
+                  showPaperShadow: hasAnyEnabledShadowPart(copiedParts),
+                  shadowParts: { ...copiedParts },
                 },
-              }
-            : ch
-        ),
-      })),
-    }));
-    showToast(`Auto lip-synced ${selectedCharacter.name} across ${mouths.length} frames`);
-  }, [audioBuffer, commitHistory, project.audio, project.fps, project.frames, selectedCharacter, showToast]);
+              };
+            }),
+          })),
+        };
+      });
+
+      const lightingNote = bumpedLighting ? " (restored visible shadow strength)" : "";
+      if (action.type === "on") {
+        showToast(`Shadows turned on for all characters (${frameCount}f)${lightingNote}`);
+      } else if (action.type === "off") {
+        showToast(`Shadows turned off for all characters (${frameCount}f)`);
+      } else if (action.type === "defaultParts") {
+        showToast(`Default shadows applied to all characters (${frameCount}f)${lightingNote}`);
+      } else if (action.type === "copyCurrentParts") {
+        showToast(`Copied shadow parts to all characters (${frameCount}f)${lightingNote}`);
+      }
+    },
+    [commitHistory, project.frames.length, selectedCharacter, shadowStatus.lightingVisible, showToast]
+  );
 
   // Character Depth Sorting
   const handleMoveCharacterLayer = useCallback(
@@ -1635,7 +1942,10 @@ export default function App() {
           ? { ...p.referenceVideo, settings: next }
           : p.referenceVideo;
 
-        if (!shouldSync || !p.audio || !p.audio.linkedToVideo) {
+        if (!shouldSync || !p.audio) {
+          return nextRefVideo === p.referenceVideo ? p : { ...p, referenceVideo: nextRefVideo };
+        }
+        if (!p.audio.linkedToVideo && patch.linkAudio !== true) {
           return nextRefVideo === p.referenceVideo ? p : { ...p, referenceVideo: nextRefVideo };
         }
         const maxAudioDur = p.audio.durationSec;
@@ -1648,6 +1958,7 @@ export default function App() {
           referenceVideo: nextRefVideo,
           audio: {
             ...p.audio,
+            linkedToVideo: true,
             offsetSec: next.offsetSec,
             trimStartSec: Math.max(0, Math.min(maxAudioDur, next.trimStartSec)),
             trimEndSec: nextEnd,
@@ -1685,27 +1996,40 @@ export default function App() {
   const handleUpdateAudio = useCallback((patch: Partial<AudioTrackData>) => {
     const curAudio = audioMetaRef.current;
     if (!curAudio) return;
-    const shouldMirrorOffset =
-      curAudio.linkedToVideo &&
+    const mirrorToVideo =
+      Boolean(curAudio.linkedToVideo) &&
       refVideoSettingsRef.current.linkAudio &&
-      patch.offsetSec !== undefined;
+      (patch.offsetSec !== undefined ||
+        patch.trimStartSec !== undefined ||
+        patch.trimEndSec !== undefined);
+
+    let nextVs: ReferenceVideoSettings | null = null;
+    if (mirrorToVideo) {
+      nextVs = {
+        ...refVideoSettingsRef.current,
+        ...(patch.offsetSec !== undefined ? { offsetSec: patch.offsetSec } : {}),
+        ...(patch.trimStartSec !== undefined ? { trimStartSec: patch.trimStartSec } : {}),
+        ...(patch.trimEndSec !== undefined ? { trimEndSec: patch.trimEndSec } : {}),
+      };
+      refVideoSettingsRef.current = nextVs;
+      setRefVideoSettings(nextVs);
+    }
 
     setProject((prev) => {
       if (!prev.audio) return prev;
       return {
         ...prev,
         audio: { ...prev.audio, ...patch },
+        ...(nextVs && prev.referenceVideo
+          ? {
+              referenceVideo: {
+                ...prev.referenceVideo,
+                settings: nextVs,
+              },
+            }
+          : {}),
       };
     });
-
-    if (shouldMirrorOffset) {
-      const nextVs: ReferenceVideoSettings = {
-        ...refVideoSettingsRef.current,
-        offsetSec: patch.offsetSec ?? 0,
-      };
-      refVideoSettingsRef.current = nextVs;
-      setRefVideoSettings(nextVs);
-    }
   }, []);
 
   const handleRemoveAudio = useCallback(() => {
@@ -1738,6 +2062,295 @@ export default function App() {
     }));
   }, []);
 
+  // Custom vector backgrounds & props handlers
+  const handleCreateCustomAsset = useCallback((kind: CustomAssetKind) => {
+    setIsPlaying(false);
+    setAssetEditor({
+      open: true,
+      asset: createBlankCustomAsset(kind),
+      isNew: true,
+    });
+  }, []);
+
+  const handleEditCustomAsset = useCallback(
+    (assetId: string) => {
+      const target = customAssets.find((a) => a.id === assetId);
+      if (!target) {
+        showToast("Asset not found");
+        return;
+      }
+      setIsPlaying(false);
+      setAssetEditor({
+        open: true,
+        asset: target,
+        isNew: false,
+      });
+    },
+    [customAssets, showToast]
+  );
+
+  const handleSaveCustomAsset = useCallback(
+    (savedAsset: CustomAsset, options?: { addToStage?: boolean }) => {
+      invalidateAssetCache(savedAsset.id);
+      const isNewAsset = assetEditor.isNew;
+      setCustomAssets((prev) => {
+        const exists = prev.some((a) => a.id === savedAsset.id);
+        return exists
+          ? prev.map((a) => (a.id === savedAsset.id ? savedAsset : a))
+          : [savedAsset, ...prev];
+      });
+
+      let addedPropId: string | null = null;
+      if (options?.addToStage && savedAsset.kind === "prop" && isNewAsset) {
+        const newInst = createPropInstanceFromAsset(savedAsset);
+        addedPropId = newInst.id;
+      }
+
+      commitHistory(isNewAsset ? `Create ${savedAsset.kind}` : `Update ${savedAsset.name}`);
+      setProject((prev) => {
+        const existingAssets = prev.customAssets ?? [];
+        const nextAssets = existingAssets.some((a) => a.id === savedAsset.id)
+          ? existingAssets.map((a) => (a.id === savedAsset.id ? savedAsset : a))
+          : [savedAsset, ...existingAssets];
+
+        const nextFrames = prev.frames.map((frame, fIdx) => {
+          let frameProps = frame.props?.map((p) =>
+            p.assetId === savedAsset.id ? { ...p, name: savedAsset.name } : p
+          );
+          if (addedPropId && fIdx === currentFrameIndex) {
+            const inst = createPropInstanceFromAsset(savedAsset, { id: addedPropId });
+            frameProps = [...(frameProps ?? []), inst];
+          }
+          return frameProps ? { ...frame, props: frameProps } : frame;
+        });
+
+        return {
+          ...prev,
+          customAssets: nextAssets,
+          ...(options?.addToStage && savedAsset.kind === "background"
+            ? { backdrop: "custom-asset" as BackdropId, customBackdropAssetId: savedAsset.id }
+            : {}),
+          frames: nextFrames,
+        };
+      });
+
+      if (addedPropId) {
+        setSelectedPropId(addedPropId);
+      }
+      setAssetEditor({ open: false, asset: null, isNew: false });
+      showToast(
+        isNewAsset
+          ? savedAsset.kind === "background"
+            ? `Saved background "${savedAsset.name}"`
+            : `Saved prop "${savedAsset.name}"`
+          : `Updated "${savedAsset.name}"`
+      );
+    },
+    [assetEditor.isNew, commitHistory, currentFrameIndex, showToast]
+  );
+
+  const handleDuplicateCustomAsset = useCallback(
+    (assetId: string) => {
+      const target = customAssets.find((a) => a.id === assetId);
+      if (!target) return;
+      const copy = duplicateCustomAsset(target);
+      setCustomAssets((prev) => [copy, ...prev]);
+      setProject((prev) => ({
+        ...prev,
+        customAssets: [copy, ...(prev.customAssets ?? [])],
+      }));
+      showToast(`Duplicated "${target.name}"`);
+    },
+    [customAssets, showToast]
+  );
+
+  const handleDeleteCustomAsset = useCallback(
+    (assetId: string) => {
+      const target = customAssets.find((a) => a.id === assetId);
+      if (!target) return;
+      commitHistory(`Delete ${target.name}`);
+      invalidateAssetCache(assetId);
+      setCustomAssets((prev) => prev.filter((a) => a.id !== assetId));
+      setProject((prev) => ({
+        ...prev,
+        customAssets: (prev.customAssets ?? []).filter((a) => a.id !== assetId),
+        ...(prev.customBackdropAssetId === assetId
+          ? { backdrop: "paper-white" as BackdropId, customBackdropAssetId: null }
+          : {}),
+        frames: prev.frames.map((frame) =>
+          frame.props
+            ? { ...frame, props: frame.props.filter((p) => p.assetId !== assetId) }
+            : frame
+        ),
+      }));
+      setSelectedPropId((cur) => {
+        if (!cur) return null;
+        const prop = currentFrame?.props?.find((p) => p.id === cur);
+        return prop?.assetId === assetId ? null : cur;
+      });
+      showToast(`Deleted "${target.name}"`);
+    },
+    [commitHistory, currentFrame, customAssets, showToast]
+  );
+
+  const handleSelectCustomBackdropAsset = useCallback((assetId: string) => {
+    setProject((prev) => ({
+      ...prev,
+      backdrop: "custom-asset",
+      customBackdropAssetId: assetId,
+    }));
+  }, []);
+
+  const handleChangeCustomAssetQuality = useCallback(
+    (assetId: string, qualityPreset: AssetQualityPresetId) => {
+      const target = customAssets.find((a) => a.id === assetId);
+      if (!target || (target.qualityPreset ?? "standard") === qualityPreset) return;
+      const updated: CustomAsset = {
+        ...target,
+        qualityPreset,
+        updatedAt: Date.now(),
+      };
+      const preset = getAssetQualityPreset(qualityPreset);
+      const dims = getAssetRenderDimensions(updated);
+      invalidateAssetCache(assetId);
+      commitHistory(`Set ${target.name} quality to ${preset.label}`);
+      setCustomAssets((prev) => prev.map((a) => (a.id === assetId ? updated : a)));
+      setProject((prev) => ({
+        ...prev,
+        customAssets: (prev.customAssets ?? []).some((a) => a.id === assetId)
+          ? (prev.customAssets ?? []).map((a) => (a.id === assetId ? updated : a))
+          : [updated, ...(prev.customAssets ?? [])],
+      }));
+      showToast(`"${target.name}" quality: ${preset.label} (${dims.width}×${dims.height})`);
+    },
+    [commitHistory, customAssets, showToast]
+  );
+
+  const handleAddPropToStage = useCallback(
+    (assetId: string) => {
+      const asset = customAssets.find((a) => a.id === assetId);
+      if (!asset) return;
+      commitHistory(`Add Prop "${asset.name}"`);
+      const inst = createPropInstanceFromAsset(asset);
+      setProject((prev) => ({
+        ...prev,
+        customAssets: mergeCustomAssets(prev.customAssets ?? [], [asset]),
+        frames: prev.frames.map((f, idx) =>
+          idx === currentFrameIndex ? { ...f, props: [...(f.props ?? []), inst] } : f
+        ),
+      }));
+      setSelectedPropId(inst.id);
+      showToast(`Added "${asset.name}" to frame`);
+    },
+    [commitHistory, currentFrameIndex, customAssets, showToast]
+  );
+
+  const handleUpdateProp = useCallback(
+    (
+      propId: string,
+      updater: (prev: PropInstance) => PropInstance,
+      shouldCommit = false,
+      actionLabel = "Transform Prop"
+    ) => {
+      if (shouldCommit) commitHistory(actionLabel);
+      setProject((prev) => ({
+        ...prev,
+        frames: prev.frames.map((f, idx) =>
+          idx === currentFrameIndex && f.props
+            ? {
+                ...f,
+                props: f.props.map((p) => (p.id === propId ? updater(p) : p)),
+              }
+            : f
+        ),
+      }));
+    },
+    [commitHistory, currentFrameIndex]
+  );
+
+  const handleDeleteProp = useCallback(
+    (propId: string) => {
+      commitHistory("Remove Prop");
+      setProject((prev) => ({
+        ...prev,
+        frames: prev.frames.map((f, idx) =>
+          idx === currentFrameIndex && f.props
+            ? { ...f, props: f.props.filter((p) => p.id !== propId) }
+            : f
+        ),
+      }));
+      setSelectedPropId((cur) => (cur === propId ? null : cur));
+    },
+    [commitHistory, currentFrameIndex]
+  );
+
+  const handleDuplicateProp = useCallback(
+    (propId: string) => {
+      const src = currentFrame?.props?.find((p) => p.id === propId);
+      if (!src) return;
+      commitHistory("Duplicate Prop");
+      const copy: PropInstance = {
+        ...src,
+        id: uid("pi"),
+        x: src.x + 24,
+        y: src.y + 24,
+      };
+      setProject((prev) => ({
+        ...prev,
+        frames: prev.frames.map((f, idx) =>
+          idx === currentFrameIndex ? { ...f, props: [...(f.props ?? []), copy] } : f
+        ),
+      }));
+      setSelectedPropId(copy.id);
+      showToast(`Duplicated "${src.name}"`);
+    },
+    [commitHistory, currentFrame, currentFrameIndex, showToast]
+  );
+
+  const handleMovePropOrder = useCallback(
+    (propId: string, dir: -1 | 1) => {
+      const props = currentFrame?.props ?? [];
+      const index = props.findIndex((p) => p.id === propId);
+      const target = index + dir;
+      if (index < 0 || target < 0 || target >= props.length) return;
+      commitHistory("Reorder Prop");
+      setProject((prev) => ({
+        ...prev,
+        frames: prev.frames.map((f, idx) => {
+          if (idx !== currentFrameIndex || !f.props) return f;
+          const next = [...f.props];
+          const [moved] = next.splice(index, 1);
+          next.splice(target, 0, moved);
+          return { ...f, props: next };
+        }),
+      }));
+    },
+    [commitHistory, currentFrame, currentFrameIndex]
+  );
+
+  const handleApplyPropToAllFrames = useCallback(
+    (propId: string) => {
+      const src = currentFrame?.props?.find((p) => p.id === propId);
+      if (!src) return;
+      commitHistory(`Copy "${src.name}" to All Frames`);
+      setProject((prev) => ({
+        ...prev,
+        frames: prev.frames.map((f) => {
+          const existing = f.props ?? [];
+          const hasSame = existing.some((p) => p.id === src.id);
+          return {
+            ...f,
+            props: hasSame
+              ? existing.map((p) => (p.id === src.id ? { ...src } : p))
+              : [...existing, { ...src }],
+          };
+        }),
+      }));
+      showToast(`Copied "${src.name}" to all frames`);
+    },
+    [commitHistory, currentFrame, showToast]
+  );
+
   const handleNewProject = useCallback(() => {
     commitHistory();
     setIsPlaying(false);
@@ -1767,6 +2380,8 @@ export default function App() {
       stageHeight: STAGE_HEIGHT,
       backdrop: "paper-white",
       customBackdropUrl: null,
+      customBackdropAssetId: null,
+      customAssets,
       customBackdropTransform: { ...DEFAULT_BACKDROP_TRANSFORM },
       lighting: { ...DEFAULT_LIGHTING },
       audio: null,
@@ -1788,12 +2403,14 @@ export default function App() {
     setProject(fresh);
     setCurrentFrameIndex(0);
     setSelectedCharacterId(fresh.frames[0].characters[0].id);
+    setSelectedPropId(null);
     showToast("Started new project");
-  }, [commitHistory, showToast, stopAudioSource, videoEl]);
+  }, [commitHistory, customAssets, showToast, stopAudioSource, videoEl]);
 
   const handleSaveJson = useCallback(() => {
     const toSave: StudioProject = {
       ...project,
+      customAssets: mergeCustomAssets(customAssets, project.customAssets),
       referenceVideo: project.referenceVideo
         ? {
             ...project.referenceVideo,
@@ -1810,7 +2427,7 @@ export default function App() {
       "cutout-project";
     triggerBlobDownload(blob, `${safeName}.json`);
     showToast("Saved project JSON");
-  }, [project, refVideoMeta, showToast]);
+  }, [customAssets, project, refVideoMeta, showToast]);
 
   const handleLoadJsonFile = useCallback(
     async (file: File) => {
@@ -1823,9 +2440,12 @@ export default function App() {
         try {
           const { project: hydrated, restoredAudio, restoredVideo } =
             await importProjectZipBundle(file);
+          const mergedAssets = mergeCustomAssets(customAssets, hydrated.customAssets);
           const loaded: StudioProject = {
             ...hydrated,
             backdrop: sanitizeBackdrop(hydrated.backdrop),
+            customBackdropAssetId: hydrated.customBackdropAssetId ?? null,
+            customAssets: mergedAssets,
             customBackdropTransform: {
               ...DEFAULT_BACKDROP_TRANSFORM,
               ...(hydrated.customBackdropTransform ?? {}),
@@ -1843,10 +2463,12 @@ export default function App() {
           };
           commitHistory("Open ZIP Bundle");
           setIsPlaying(false);
+          setCustomAssets(mergedAssets);
           setProject(loaded);
           setCurrentFrameIndex(0);
           setSelectedFrameIndices([0]);
           setSelectedCharacterId(loaded.frames[0]?.characters[0]?.id ?? null);
+          setSelectedPropId(null);
           await restoreProjectMedia(loaded);
           const parts = [
             restoredVideo ? "video" : null,
@@ -1870,9 +2492,12 @@ export default function App() {
           if (!parsed.frames || !Array.isArray(parsed.frames) || parsed.frames.length === 0) {
             throw new Error("Invalid project file");
           }
+          const mergedAssets = mergeCustomAssets(customAssets, parsed.customAssets);
           const loaded: StudioProject = {
             ...parsed,
             backdrop: sanitizeBackdrop(parsed.backdrop),
+            customBackdropAssetId: parsed.customBackdropAssetId ?? null,
+            customAssets: mergedAssets,
             customBackdropTransform: {
               ...DEFAULT_BACKDROP_TRANSFORM,
               ...(parsed.customBackdropTransform ?? {}),
@@ -1890,10 +2515,12 @@ export default function App() {
           };
           commitHistory("Open Project");
           setIsPlaying(false);
+          setCustomAssets(mergedAssets);
           setProject(loaded);
           setCurrentFrameIndex(0);
           setSelectedFrameIndices([0]);
           setSelectedCharacterId(loaded.frames[0]?.characters[0]?.id ?? null);
+          setSelectedPropId(null);
           void restoreProjectMedia(loaded);
         } catch {
           showToast("Could not read project JSON");
@@ -1901,7 +2528,7 @@ export default function App() {
       };
       reader.readAsText(file);
     },
-    [commitHistory, restoreProjectMedia, showToast]
+    [commitHistory, customAssets, restoreProjectMedia, showToast]
   );
 
   // Project Library & Portable ZIP Bundle handlers
@@ -1909,6 +2536,7 @@ export default function App() {
     try {
       const toExport: StudioProject = {
         ...project,
+        customAssets: mergeCustomAssets(customAssets, project.customAssets),
         referenceVideo: project.referenceVideo
           ? {
               ...project.referenceVideo,
@@ -1931,7 +2559,7 @@ export default function App() {
     } catch {
       showToast("Could not create ZIP bundle");
     }
-  }, [project, refVideoMeta, showToast]);
+  }, [customAssets, project, refVideoMeta, showToast]);
 
   const handleSaveCurrentToLibrary = useCallback(async () => {
     const id = project.id || uid("proj");
@@ -1952,7 +2580,9 @@ export default function App() {
           null,
           undefined,
           false,
-          0
+          0,
+          customAssets,
+          project.customBackdropAssetId ?? null
         );
         thumbnailDataUrl = c.toDataURL("image/jpeg", 0.78);
       }
@@ -1963,6 +2593,7 @@ export default function App() {
     const updatedProj: StudioProject = {
       ...project,
       id,
+      customAssets: mergeCustomAssets(customAssets, project.customAssets),
       referenceVideo: project.referenceVideo
         ? {
             ...project.referenceVideo,
@@ -1992,16 +2623,19 @@ export default function App() {
     } else {
       showToast("Could not save project to library");
     }
-  }, [atlasReady, customBackdropImage, project, refVideoMeta, showToast]);
+  }, [atlasReady, customAssets, customBackdropImage, project, refVideoMeta, showToast]);
 
   const handleOpenLibraryProject = useCallback(
     (record: SavedProjectRecord) => {
       commitHistory("Open Library Project");
       setIsPlaying(false);
+      const mergedAssets = mergeCustomAssets(customAssets, record.project.customAssets);
       const loaded: StudioProject = {
         ...record.project,
         id: record.id,
         backdrop: sanitizeBackdrop(record.project.backdrop),
+        customBackdropAssetId: record.project.customBackdropAssetId ?? null,
+        customAssets: mergedAssets,
         customBackdropTransform: {
           ...DEFAULT_BACKDROP_TRANSFORM,
           ...(record.project.customBackdropTransform ?? {}),
@@ -2009,13 +2643,15 @@ export default function App() {
         lighting: { ...DEFAULT_LIGHTING, ...(record.project.lighting ?? {}) },
         frames: normalizeFramesCharacterNames(record.project.frames),
       };
+      setCustomAssets(mergedAssets);
       setProject(loaded);
       setCurrentFrameIndex(0);
       setSelectedFrameIndices([0]);
       setSelectedCharacterId(loaded.frames[0]?.characters[0]?.id ?? null);
+      setSelectedPropId(null);
       void restoreProjectMedia(loaded);
     },
-    [commitHistory, restoreProjectMedia]
+    [commitHistory, customAssets, restoreProjectMedia]
   );
 
   const handleDuplicateLibraryProject = useCallback(
@@ -2039,6 +2675,7 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+      if (assetEditor.open) return;
       if (exportOpen || shortcutsOpen) {
         if (e.key === "Escape") {
           setExportOpen(false);
@@ -2115,6 +2752,7 @@ export default function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    assetEditor.open,
     exportOpen,
     shortcutsOpen,
     project.frames.length,
@@ -2177,7 +2815,8 @@ export default function App() {
           playsInline
           muted
           preload="auto"
-          className="hidden"
+          aria-hidden="true"
+          className="fixed -left-[9999px] -top-[9999px] w-[160px] h-[90px] opacity-[0.001] pointer-events-none"
           onLoadedMetadata={(e) => {
             const dur = e.currentTarget.duration;
             if (Number.isFinite(dur) && dur > 0) {
@@ -2198,6 +2837,16 @@ export default function App() {
                         durationSec: dur,
                         settings: nextSettings,
                       },
+                      ...(prev.audio?.linkedToVideo &&
+                      nextSettings.linkAudio &&
+                      nextSettings !== cur
+                        ? {
+                            audio: {
+                              ...prev.audio,
+                              trimEndSec: Math.min(prev.audio.durationSec, nextSettings.trimEndSec),
+                            },
+                          }
+                        : {}),
                     }
                   : prev
               );
@@ -2207,6 +2856,7 @@ export default function App() {
       )}
 
       <StudioHeader
+        projectName={project.name}
         onNewProject={handleNewProject}
         onOpenProjects={() => {
           setProjectsModalTab("projects");
@@ -2241,11 +2891,19 @@ export default function App() {
               backdrop={project.backdrop}
               customBackdropImage={customBackdropImage}
               customBackdropTransform={activeBackdropTransform}
+              customBackdropAssetId={project.customBackdropAssetId ?? null}
+              customAssets={customAssets}
+              selectedPropId={selectedPropId}
+              onSelectProp={setSelectedPropId}
+              onUpdateProp={handleUpdateProp}
+              onEditCustomAsset={handleEditCustomAsset}
+              onSelectCustomBackdropAsset={handleSelectCustomBackdropAsset}
               lighting={activeLighting}
               onionSkin={onionSkin}
               refVideoEl={videoEl}
               refVideoSettings={refVideoSettings}
               hasRefVideo={Boolean(refVideoUrl)}
+              playbackClockRef={playbackClockRef}
               onToggleRefVideoVisible={() =>
                 handleChangeRefVideoSettings({ visible: !refVideoSettingsRef.current.visible })
               }
@@ -2278,12 +2936,39 @@ export default function App() {
               }
               onToggleShadow={() => {
                 if (!selectedCharacter) return;
-                handleUpdatePose(
-                  selectedCharacter.id,
-                  (p) => ({ ...p, showPaperShadow: !p.showPaperShadow }),
-                  true,
-                  "Toggle Shadow"
-                );
+                const turningOn = !selectedCharacter.pose.showPaperShadow;
+                if (turningOn) {
+                  commitHistory("Toggle Shadow");
+                  setProject((prev) => ({
+                    ...prev,
+                    lighting: ensureVisibleShadowLighting(prev.lighting),
+                    frames: prev.frames.map((f, idx) =>
+                      idx !== currentFrameIndex
+                        ? f
+                        : {
+                            ...f,
+                            characters: f.characters.map((ch) => {
+                              if (ch.id !== selectedCharacter.id) return ch;
+                              const parts =
+                                ch.pose.shadowParts && hasAnyEnabledShadowPart(ch.pose.shadowParts)
+                                  ? { ...DEFAULT_SHADOW_PARTS, ...ch.pose.shadowParts }
+                                  : { ...DEFAULT_SHADOW_PARTS };
+                              return {
+                                ...ch,
+                                pose: { ...ch.pose, showPaperShadow: true, shadowParts: parts },
+                              };
+                            }),
+                          }
+                    ),
+                  }));
+                } else {
+                  handleUpdatePose(
+                    selectedCharacter.id,
+                    (p) => ({ ...p, showPaperShadow: false }),
+                    true,
+                    "Toggle Shadow"
+                  );
+                }
               }}
               onFlipCharacter={() => {
                 if (!selectedCharacter) return;
@@ -2370,17 +3055,22 @@ export default function App() {
               missingRefVideoName={project.referenceVideo?.name ?? null}
               onChangeLighting={handleChangeLighting}
               onSelectLightingPreset={handleSelectLightingPreset}
+              shadowStatus={shadowStatus}
+              onApplyShadowsAll={handleApplyShadowsAll}
               onChangeProjectName={(name) =>
                 setProject((prev) => ({ ...prev, name }))
               }
               customPresets={customPresets}
               hasCopiedPose={Boolean(copiedPose)}
               hasCopiedPart={Boolean(copiedPart)}
+              totalFrames={project.frames.length}
+              currentFrameIndex={currentFrameIndex}
               selectedFrameCount={selectedFrameIndices.length}
               onCopyPose={handleCopyPose}
               onPastePose={handlePastePose}
               onCopyPart={handleCopyPart}
               onPastePart={handlePastePart}
+              onOffsetPartsAcrossFrames={handleOffsetPartsAcrossFrames}
               onSaveCustomPreset={handleSaveCustomPreset}
               onApplyCustomPreset={handleApplyCustomPreset}
               onDeleteCustomPreset={handleDeleteCustomPreset}
@@ -2393,6 +3083,23 @@ export default function App() {
                 setProjectsModalTab("storage");
                 setProjectsModalOpen(true);
               }}
+              customAssets={customAssets}
+              customBackdropAssetId={project.customBackdropAssetId ?? null}
+              frameProps={currentFrame?.props ?? []}
+              selectedPropId={selectedPropId}
+              onSelectProp={setSelectedPropId}
+              onCreateCustomAsset={handleCreateCustomAsset}
+              onEditCustomAsset={handleEditCustomAsset}
+              onDuplicateCustomAsset={handleDuplicateCustomAsset}
+              onDeleteCustomAsset={handleDeleteCustomAsset}
+              onSelectCustomBackdropAsset={handleSelectCustomBackdropAsset}
+              onChangeCustomAssetQuality={handleChangeCustomAssetQuality}
+              onAddPropToStage={handleAddPropToStage}
+              onUpdateProp={handleUpdateProp}
+              onDeleteProp={handleDeleteProp}
+              onDuplicateProp={handleDuplicateProp}
+              onMovePropOrder={handleMovePropOrder}
+              onApplyPropToAllFrames={handleApplyPropToAllFrames}
             />
           </>
         )}
@@ -2416,6 +3123,8 @@ export default function App() {
         backdrop={project.backdrop}
         customBackdropImage={customBackdropImage}
         customBackdropTransform={activeBackdropTransform}
+        customBackdropAssetId={project.customBackdropAssetId ?? null}
+        customAssets={customAssets}
         lighting={activeLighting}
         onionSkin={onionSkin}
         audio={project.audio ?? null}
@@ -2464,7 +3173,6 @@ export default function App() {
         onUpdateAudio={handleUpdateAudio}
         onRemoveAudio={handleRemoveAudio}
         onToggleAudioScrub={() => setAudioScrubEnabled((v) => !v)}
-        onAutoLipSync={handleAutoLipSync}
       />
 
       <ExportModal
@@ -2474,6 +3182,8 @@ export default function App() {
         backdrop={project.backdrop}
         customBackdropImage={customBackdropImage}
         customBackdropTransform={activeBackdropTransform}
+        customBackdropAssetId={project.customBackdropAssetId ?? null}
+        customAssets={customAssets}
         lighting={activeLighting}
         refVideoEl={videoEl}
         refVideoSettings={refVideoSettings}
@@ -2491,6 +3201,8 @@ export default function App() {
         backdrop={project.backdrop}
         customBackdropImage={customBackdropImage}
         customBackdropTransform={activeBackdropTransform}
+        customBackdropAssetId={project.customBackdropAssetId ?? null}
+        customAssets={customAssets}
         lighting={activeLighting}
         onClose={() => setTweenOpen(false)}
         onInsert={handleInsertTweenFrames}
@@ -2521,6 +3233,14 @@ export default function App() {
       <ShortcutsModal
         open={shortcutsOpen}
         onClose={() => setShortcutsOpen(false)}
+      />
+
+      <AssetEditorModal
+        open={assetEditor.open}
+        initialAsset={assetEditor.asset}
+        isNew={assetEditor.isNew}
+        onClose={() => setAssetEditor({ open: false, asset: null, isNew: false })}
+        onSave={handleSaveCustomAsset}
       />
     </div>
   );

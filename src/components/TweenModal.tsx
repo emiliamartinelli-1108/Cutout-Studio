@@ -4,6 +4,7 @@ import {
   type AnimationFrame,
   type BackdropId,
   type BackdropTransform,
+  type CustomAsset,
   type EasingId,
   type LightingSettings,
 } from "../types/studio";
@@ -18,6 +19,8 @@ interface TweenModalProps {
   backdrop: BackdropId;
   customBackdropImage: HTMLImageElement | null;
   customBackdropTransform?: BackdropTransform;
+  customBackdropAssetId?: string | null;
+  customAssets?: CustomAsset[];
   lighting: LightingSettings;
   onClose: () => void;
   onInsert: (count: number, easing: EasingId) => void;
@@ -39,6 +42,8 @@ export function TweenModal({
   backdrop,
   customBackdropImage,
   customBackdropTransform,
+  customBackdropAssetId = null,
+  customAssets = [],
   lighting,
   onClose,
   onInsert,
@@ -59,6 +64,7 @@ export function TweenModal({
         id: uid("prev"),
         durationMultiplier: 1,
         camera: interpolateCamera(frameA.camera, frameB.camera, easedT),
+        props: frameA.props ? frameA.props.map((p) => ({ ...p })) : undefined,
         characters: frameA.characters.map((ca) => {
           const cb = frameB.characters.find((c) => c.id === ca.id);
           return cb
@@ -95,7 +101,9 @@ export function TweenModal({
       null,
       undefined,
       false,
-      previewIdx
+      previewIdx,
+      customAssets,
+      customBackdropAssetId
     );
   }, [
     open,
@@ -104,6 +112,8 @@ export function TweenModal({
     backdrop,
     customBackdropImage,
     customBackdropTransform,
+    customBackdropAssetId,
+    customAssets,
     lighting,
   ]);
 

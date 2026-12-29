@@ -7,7 +7,6 @@ import {
   Copy,
   Flag,
   Layers,
-  Mic,
   Music,
   Pause,
   Play,
@@ -78,7 +77,6 @@ interface TimelinePanelProps {
   onUpdateAudio: (patch: Partial<AudioTrackData>) => void;
   onRemoveAudio: () => void;
   onToggleAudioScrub: () => void;
-  onAutoLipSync: () => void;
 }
 
 interface FrameThumbProps {
@@ -296,7 +294,6 @@ export function TimelinePanel({
   onUpdateAudio,
   onRemoveAudio,
   onToggleAudioScrub,
-  onAutoLipSync,
 }: TimelinePanelProps) {
   const [showOnionSettings, setShowOnionSettings] = useState(false);
   const [markerPopoverOpen, setMarkerPopoverOpen] = useState(false);
@@ -582,128 +579,142 @@ export function TimelinePanel({
         </div>
       )}
 
-      {/* Timeline Controls Bar */}
+      {/* Timeline Controls Bar — grouped into Transport, Timing/Guides, Frame Actions, Order & Collapse */}
       <div className="h-10 shrink-0 px-4 flex items-center justify-between gap-3 border-b border-neutral-200 bg-white overflow-x-auto">
-        <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => onSelectFrame(0)}
-            className="p-1.5 rounded text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100 transition-colors cursor-pointer"
-            title="Go to first frame"
-            aria-label="Go to first frame"
-          >
-            <SkipBack className="w-3.5 h-3.5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onSelectFrame(Math.max(0, currentFrameIndex - 1))}
-            className="p-1.5 rounded text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100 transition-colors cursor-pointer"
-            title="Previous frame (Left Arrow)"
-            aria-label="Previous frame"
-          >
-            <ChevronLeft className="w-4 h-4" />
-          </button>
-
-          <button
-            type="button"
-            onClick={onTogglePlay}
-            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium bg-neutral-950 text-white hover:bg-neutral-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            title="Play or pause (Space)"
-          >
-            {isPlaying ? (
-              <>
-                <Pause className="w-3 h-3" /> Pause
-              </>
-            ) : (
-              <>
-                <Play className="w-3 h-3" /> Play
-              </>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
-              onSelectFrame(Math.min(frames.length - 1, currentFrameIndex + 1))
-            }
-            className="p-1.5 rounded text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100 transition-colors cursor-pointer"
-            title="Next frame (Right Arrow)"
-            aria-label="Next frame"
-          >
-            <ChevronRight className="w-4 h-4" />
-          </button>
-
-          <button
-            type="button"
-            onClick={onToggleLoop}
-            className={`p-1.5 rounded transition-colors cursor-pointer border ${
-              loop
-                ? "bg-neutral-950 text-white border-neutral-950"
-                : "bg-white text-neutral-500 border-neutral-200 hover:text-neutral-950"
-            }`}
-            title="Loop playback"
-            aria-label="Loop playback"
-          >
-            <Repeat className="w-3 h-3" />
-          </button>
-
-          <span className="h-4 w-px bg-neutral-200 mx-0.5" aria-hidden="true" />
-
-          <div className="flex items-center gap-1">
-            <label htmlFor="fps-select" className="text-[11px] text-neutral-500">
-              FPS
-            </label>
-            <select
-              id="fps-select"
-              value={fps}
-              onChange={(e) => onChangeFps(Number(e.target.value))}
-              className="font-mono-num bg-white text-neutral-900 font-medium text-[11px] px-1.5 py-0.5 rounded border border-neutral-200 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-neutral-950"
-            >
-              {FPS_OPTIONS.map((v) => (
-                <option key={v} value={v}>
-                  {v}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <span className="font-mono-num text-[11px] text-neutral-900 pl-1 whitespace-nowrap">
-            {String(currentFrameIndex + 1).padStart(2, "0")} /{" "}
-            {String(frames.length).padStart(2, "0")}
-          </span>
-          <span className="font-mono-num text-[11px] text-neutral-500 hidden sm:inline whitespace-nowrap">
-            · {totalSeconds.toFixed(1)}s
-          </span>
-
-          <button
-            type="button"
-            onClick={() => setShowOnionSettings((v) => !v)}
-            className={`hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap border ${
-              showOnionSettings || onionSkin.enabled
-                ? "bg-neutral-950 text-white border-neutral-950"
-                : "bg-white text-neutral-600 border-neutral-200 hover:text-neutral-950"
-            }`}
-          >
-            <Layers className="w-3 h-3" />
-            Onion
-          </button>
-
-          {multiSelected && (
+        <div className="flex items-center gap-2 shrink-0">
+          {/* Transport */}
+          <div className="flex items-center gap-0.5 shrink-0">
             <button
               type="button"
-              onClick={onClearFrameSelection}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-neutral-950 text-white text-[10px] font-medium cursor-pointer whitespace-nowrap"
-              title="Click to clear multi-selection"
+              onClick={() => onSelectFrame(0)}
+              className="inline-flex items-center justify-center w-7 h-7 rounded-md text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100 transition-colors cursor-pointer"
+              title="Go to first frame"
+              aria-label="Go to first frame"
             >
-              {selectedFrameIndices.length} selected ×
+              <SkipBack className="w-3.5 h-3.5" />
             </button>
-          )}
+
+            <button
+              type="button"
+              onClick={() => onSelectFrame(Math.max(0, currentFrameIndex - 1))}
+              className="inline-flex items-center justify-center w-7 h-7 rounded-md text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100 transition-colors cursor-pointer"
+              title="Previous frame (Left Arrow)"
+              aria-label="Previous frame"
+            >
+              <ChevronLeft className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={onTogglePlay}
+              className="inline-flex items-center gap-1.5 h-7 px-3 mx-0.5 rounded-md text-xs font-medium bg-neutral-950 text-white hover:bg-neutral-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              title="Play or pause (Space)"
+            >
+              {isPlaying ? (
+                <>
+                  <Pause className="w-3 h-3" /> Pause
+                </>
+              ) : (
+                <>
+                  <Play className="w-3 h-3" /> Play
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                onSelectFrame(Math.min(frames.length - 1, currentFrameIndex + 1))
+              }
+              className="inline-flex items-center justify-center w-7 h-7 rounded-md text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100 transition-colors cursor-pointer"
+              title="Next frame (Right Arrow)"
+              aria-label="Next frame"
+            >
+              <ChevronRight className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={onToggleLoop}
+              className={`inline-flex items-center justify-center w-7 h-7 rounded-md transition-colors cursor-pointer border ${
+                loop
+                  ? "bg-neutral-950 text-white border-neutral-950"
+                  : "bg-white text-neutral-500 border-neutral-200 hover:text-neutral-950 hover:border-neutral-400"
+              }`}
+              title="Loop playback"
+              aria-label="Loop playback"
+            >
+              <Repeat className="w-3 h-3" />
+            </button>
+          </div>
+
+          <span className="h-4 w-px bg-neutral-200 shrink-0" aria-hidden="true" />
+
+          {/* Timing & Counter */}
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-1">
+              <label htmlFor="fps-select" className="text-[11px] font-medium text-neutral-500">
+                FPS
+              </label>
+              <select
+                id="fps-select"
+                value={fps}
+                onChange={(e) => onChangeFps(Number(e.target.value))}
+                className="font-mono-num h-7 bg-white text-neutral-950 font-medium text-[11px] px-1.5 rounded-md border border-neutral-200 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-neutral-950 cursor-pointer"
+              >
+                {FPS_OPTIONS.map((v) => (
+                  <option key={v} value={v}>
+                    {v}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex items-center gap-1 font-mono-num text-[11px] text-neutral-900 whitespace-nowrap">
+              <span className="font-medium">
+                {String(currentFrameIndex + 1).padStart(2, "0")}/
+                {String(frames.length).padStart(2, "0")}
+              </span>
+              <span className="text-neutral-400 hidden sm:inline">
+                · {totalSeconds.toFixed(1)}s
+              </span>
+            </div>
+          </div>
+
+          <span className="h-4 w-px bg-neutral-200 hidden sm:inline-block shrink-0" aria-hidden="true" />
+
+          {/* Onion Skin & Multi-Selection */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowOnionSettings((v) => !v)}
+              className={`hidden sm:inline-flex items-center gap-1 h-7 px-2.5 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap border ${
+                showOnionSettings || onionSkin.enabled
+                  ? "bg-neutral-950 text-white border-neutral-950"
+                  : "bg-white text-neutral-600 border-neutral-200 hover:text-neutral-950 hover:border-neutral-400"
+              }`}
+            >
+              <Layers className="w-3 h-3" />
+              Onion
+            </button>
+
+            {multiSelected && (
+              <button
+                type="button"
+                onClick={onClearFrameSelection}
+                className="inline-flex items-center gap-1 h-6 px-2 rounded bg-neutral-950 text-white text-[10px] font-medium cursor-pointer whitespace-nowrap"
+                title="Click to clear multi-selection"
+              >
+                {selectedFrameIndices.length} selected ×
+              </button>
+            )}
+          </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
+          {/* Hold Beats */}
           {activeFrame && (
-            <div className="hidden lg:flex items-center gap-1 shrink-0">
+            <div className="hidden lg:flex items-center gap-1.5 shrink-0">
               <span className="text-[11px] font-medium text-neutral-500">Hold</span>
               <div className="flex items-center gap-0.5 p-0.5 h-7 rounded-md bg-neutral-100 border border-neutral-200">
                 {[1, 2, 3, 4].map((h) => (
@@ -729,67 +740,75 @@ export function TimelinePanel({
             </div>
           )}
 
-          <button
-            type="button"
-            onClick={onAddFrame}
-            className="inline-flex items-center gap-1 h-7 px-2 rounded-md text-[11px] font-medium bg-white text-neutral-900 border border-neutral-200 hover:border-neutral-400 cursor-pointer whitespace-nowrap"
-            title="Add frame after current (N)"
-          >
-            <Plus className="w-3 h-3" /> Add
-          </button>
+          <span className="h-4 w-px bg-neutral-200 hidden lg:inline-block shrink-0" aria-hidden="true" />
 
-          <button
-            type="button"
-            onClick={onDuplicateFrame}
-            className="inline-flex items-center gap-1 h-7 px-2 rounded-md text-[11px] font-medium bg-white text-neutral-900 border border-neutral-200 hover:border-neutral-400 cursor-pointer whitespace-nowrap"
-            title={
-              multiSelected
-                ? `Duplicate ${selectedFrameIndices.length} selected frames`
-                : "Duplicate current frame (Ctrl+D)"
-            }
-          >
-            <Copy className="w-3 h-3" /> Dup
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenTween}
-            disabled={!canTween}
-            className="inline-flex items-center gap-1 h-7 px-2 rounded-md text-[11px] font-medium bg-white text-neutral-900 border border-neutral-200 hover:border-neutral-400 disabled:opacity-35 disabled:pointer-events-none cursor-pointer whitespace-nowrap"
-            title="Preview and insert eased in-between frames to the next frame"
-          >
-            <Wand2 className="w-3 h-3" /> Tween
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenAutoAnimate}
-            className="inline-flex items-center gap-1 h-7 px-2 rounded-md text-[11px] font-medium bg-white text-neutral-900 border border-neutral-200 hover:border-neutral-400 cursor-pointer whitespace-nowrap"
-            title="Generate auto-blinks across frames"
-          >
-            <Sparkles className="w-3 h-3" /> Auto
-          </button>
-
-          <button
-            type="button"
-            onClick={openMarkerEditor}
-            className={`inline-flex items-center justify-center w-7 h-7 rounded-md border cursor-pointer transition-colors ${
-              activeFrame?.marker || markerPopoverOpen
-                ? "bg-amber-100 border-amber-400 text-amber-900"
-                : "bg-white border-neutral-200 text-neutral-600 hover:text-neutral-950"
-            }`}
-            title={activeFrame?.marker ? `Marker: ${activeFrame.marker}` : "Add marker/note to frame"}
-            aria-label="Frame marker"
-          >
-            <Flag className="w-3.5 h-3.5" />
-          </button>
-
+          {/* Frame Creation & Tools */}
           <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={onAddFrame}
+              className="inline-flex items-center gap-1 h-7 px-2 rounded-md text-[11px] font-medium bg-white text-neutral-900 border border-neutral-200 hover:border-neutral-400 cursor-pointer whitespace-nowrap"
+              title="Add frame after current (N)"
+            >
+              <Plus className="w-3 h-3" /> Add
+            </button>
+
+            <button
+              type="button"
+              onClick={onDuplicateFrame}
+              className="inline-flex items-center gap-1 h-7 px-2 rounded-md text-[11px] font-medium bg-white text-neutral-900 border border-neutral-200 hover:border-neutral-400 cursor-pointer whitespace-nowrap"
+              title={
+                multiSelected
+                  ? `Duplicate ${selectedFrameIndices.length} selected frames`
+                  : "Duplicate current frame (Ctrl+D)"
+              }
+            >
+              <Copy className="w-3 h-3" /> Dup
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenTween}
+              disabled={!canTween}
+              className="inline-flex items-center gap-1 h-7 px-2 rounded-md text-[11px] font-medium bg-white text-neutral-900 border border-neutral-200 hover:border-neutral-400 disabled:opacity-35 disabled:pointer-events-none cursor-pointer whitespace-nowrap"
+              title="Preview and insert eased in-between frames to the next frame"
+            >
+              <Wand2 className="w-3 h-3" /> Tween
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenAutoAnimate}
+              className="inline-flex items-center gap-1 h-7 px-2 rounded-md text-[11px] font-medium bg-white text-neutral-900 border border-neutral-200 hover:border-neutral-400 cursor-pointer whitespace-nowrap"
+              title="Generate auto-blinks across frames"
+            >
+              <Sparkles className="w-3 h-3" /> Auto
+            </button>
+
+            <button
+              type="button"
+              onClick={openMarkerEditor}
+              className={`inline-flex items-center justify-center w-7 h-7 rounded-md border cursor-pointer transition-colors ${
+                activeFrame?.marker || markerPopoverOpen
+                  ? "bg-amber-100 border-amber-400 text-amber-900"
+                  : "bg-white border-neutral-200 text-neutral-600 hover:text-neutral-950 hover:border-neutral-400"
+              }`}
+              title={activeFrame?.marker ? `Marker: ${activeFrame.marker}` : "Add marker/note to frame"}
+              aria-label="Frame marker"
+            >
+              <Flag className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <span className="h-4 w-px bg-neutral-200 shrink-0" aria-hidden="true" />
+
+          {/* Frame Reorder & Remove */}
+          <div className="inline-flex items-center h-7 rounded-md border border-neutral-200 bg-white overflow-hidden divide-x divide-neutral-200 shrink-0">
             <button
               type="button"
               onClick={() => onMoveFrame(-1)}
               disabled={currentFrameIndex === 0}
-              className="inline-flex items-center justify-center w-7 h-7 rounded-md text-neutral-600 hover:text-neutral-950 border border-neutral-200 bg-white disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
+              className="inline-flex items-center justify-center w-7 h-full text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100 disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
               title="Move frame left"
               aria-label="Move frame left"
             >
@@ -799,7 +818,7 @@ export function TimelinePanel({
               type="button"
               onClick={() => onMoveFrame(1)}
               disabled={currentFrameIndex === frames.length - 1}
-              className="inline-flex items-center justify-center w-7 h-7 rounded-md text-neutral-600 hover:text-neutral-950 border border-neutral-200 bg-white disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
+              className="inline-flex items-center justify-center w-7 h-full text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100 disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
               title="Move frame right"
               aria-label="Move frame right"
             >
@@ -809,7 +828,7 @@ export function TimelinePanel({
               type="button"
               onClick={onDeleteFrame}
               disabled={frames.length <= 1}
-              className="inline-flex items-center justify-center w-7 h-7 rounded-md text-neutral-600 hover:text-red-600 hover:bg-red-50 border border-neutral-200 bg-white disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
+              className="inline-flex items-center justify-center w-7 h-full text-neutral-600 hover:text-red-600 hover:bg-red-50 disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
               title={
                 multiSelected
                   ? `Delete ${selectedFrameIndices.length} selected frames`
@@ -1066,36 +1085,27 @@ export function TimelinePanel({
               )}
 
               {hasAudioBuffer && (
-                <>
-                  <button
-                    type="button"
-                    onClick={onToggleAudioScrub}
-                    className={`hidden md:inline-flex items-center gap-1 px-2 py-1 rounded text-[10px] font-medium border cursor-pointer shrink-0 ${
-                      audioScrubEnabled
-                        ? "bg-neutral-950 text-white border-neutral-950"
-                        : "bg-white text-neutral-600 border-neutral-200 hover:border-neutral-400"
-                    }`}
-                    title="Hear a short audio snippet when stepping frames"
-                  >
-                    Scrub
-                  </button>
-                  <button
-                    type="button"
-                    onClick={onAutoLipSync}
-                    className="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded text-[10px] font-medium bg-white text-neutral-800 border border-neutral-200 hover:border-neutral-950 cursor-pointer shrink-0"
-                    title="Auto-assign mouth sprites from audio loudness"
-                  >
-                    <Mic className="w-3 h-3" />
-                    Lip-Sync
-                  </button>
-                </>
+                <button
+                  type="button"
+                  onClick={onToggleAudioScrub}
+                  className={`hidden md:inline-flex items-center h-7 px-2.5 rounded-md text-[11px] font-medium border cursor-pointer shrink-0 transition-colors ${
+                    audioScrubEnabled
+                      ? "bg-neutral-950 text-white border-neutral-950"
+                      : "bg-white text-neutral-600 border-neutral-200 hover:border-neutral-400 hover:text-neutral-950"
+                  }`}
+                  title="Hear a short audio snippet when stepping frames"
+                >
+                  Scrub
+                </button>
               )}
 
-              <div className="flex items-center gap-1 shrink-0">
+              <span className="h-4 w-px bg-neutral-200 shrink-0" aria-hidden="true" />
+
+              <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
                   onClick={() => onUpdateAudio({ muted: !audio.muted })}
-                  className={`p-1 rounded border transition-colors cursor-pointer ${
+                  className={`inline-flex items-center justify-center w-7 h-7 rounded-md border transition-colors cursor-pointer ${
                     audio.muted
                       ? "bg-neutral-950 text-white border-neutral-950"
                       : "bg-white text-neutral-700 border-neutral-200 hover:border-neutral-400"
@@ -1127,44 +1137,48 @@ export function TimelinePanel({
                 />
               </div>
 
-              <div className="hidden xl:flex items-center gap-1 shrink-0">
-                <label htmlFor="audio-offset" className="text-[10px] text-neutral-500">
+              <div className="hidden xl:flex items-center gap-1.5 shrink-0">
+                <label htmlFor="audio-offset" className="text-[11px] font-medium text-neutral-500">
                   Start
                 </label>
                 <NumericValueInput
                   id="audio-offset"
-                  value={Number(audio.offsetSec.toFixed(1))}
+                  value={Number(audio.offsetSec.toFixed(2))}
                   min={-600}
                   max={600}
-                  step={0.1}
+                  step={0.05}
                   suffix="s"
                   ariaLabel="Audio start offset"
                   title="Start offset in seconds"
                   className="w-[62px]"
                   onChange={(v) =>
-                    onUpdateAudio({ offsetSec: Number.isFinite(v) ? v : 0 })
+                    onUpdateAudio({ offsetSec: Number.isFinite(v) ? Number(v.toFixed(2)) : 0 })
                   }
                 />
               </div>
 
-              <button
-                type="button"
-                onClick={() => audioInputRef.current?.click()}
-                className="p-1.5 rounded bg-white border border-neutral-200 text-neutral-600 hover:text-neutral-950 hover:border-neutral-400 cursor-pointer shrink-0"
-                title="Replace or relink audio file"
-                aria-label="Replace audio file"
-              >
-                <Upload className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={onRemoveAudio}
-                className="p-1.5 rounded bg-white border border-neutral-200 text-neutral-600 hover:text-neutral-950 hover:border-neutral-400 cursor-pointer shrink-0"
-                title="Remove audio track"
-                aria-label="Remove audio track"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
+              <span className="h-4 w-px bg-neutral-200 shrink-0" aria-hidden="true" />
+
+              <div className="inline-flex items-center h-7 rounded-md border border-neutral-200 bg-white overflow-hidden divide-x divide-neutral-200 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => audioInputRef.current?.click()}
+                  className="inline-flex items-center justify-center w-7 h-full text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100 cursor-pointer"
+                  title="Replace or relink audio file"
+                  aria-label="Replace audio file"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={onRemoveAudio}
+                  className="inline-flex items-center justify-center w-7 h-full text-neutral-600 hover:text-red-600 hover:bg-red-50 cursor-pointer"
+                  title="Remove audio track"
+                  aria-label="Remove audio track"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
             </div>
           )}
         </div>

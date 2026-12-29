@@ -12,7 +12,7 @@ import {
   STAGE_WIDTH,
 } from "../types/studio";
 import { SINGLE_EYE_INDICES, type SpriteSheetKey } from "../data/cartmanSprites";
-import { type LoadedSprite, spriteAtlas } from "./spriteAtlas";
+import { drawImageMipmapped, type LoadedSprite, spriteAtlas } from "./spriteAtlas";
 import { getColoredSpriteCanvas } from "./partColorizer";
 import { getDirectionalShadow } from "./lightingRenderer";
 import { renderStanCharacter, type ShadowRenderMode } from "./stanRig";
@@ -142,7 +142,7 @@ function drawSpriteAt(
   ctx.save();
   ctx.translate(drawX + dw / 2, drawY + dh / 2);
   ctx.scale((flipX ? -1 : 1) * scaleX, (flipY ? -1 : 1) * scaleY);
-  ctx.drawImage(sourceCanvas, -dw / 2, -dh / 2, dw, dh);
+  drawImageMipmapped(ctx, sourceCanvas, -dw / 2, -dh / 2, dw, dh);
   ctx.restore();
 }
 
@@ -1001,6 +1001,10 @@ export function renderCharactersWithUnifiedShadows(
     const mctx = shadowBodyMaskCanvas.getContext("2d");
 
     if (rctx && fctx && actx && mctx) {
+      for (const sctx of [rctx, fctx, actx, mctx]) {
+        sctx.imageSmoothingEnabled = true;
+        sctx.imageSmoothingQuality = "high";
+      }
       rctx.setTransform(1, 0, 0, 1, 0, 0);
       rctx.clearRect(0, 0, cw, ch);
       rctx.globalCompositeOperation = "source-over";
@@ -1017,6 +1021,9 @@ export function renderCharactersWithUnifiedShadows(
           ((char.characterId === "stan" || char.characterId === "kenny") &&
             Boolean(p.hat?.enabled) &&
             isPartShadowEnabled(p, "hat")) ||
+          ((char.characterId === "stan" || char.characterId === "kyle") &&
+            Boolean(p.collar?.enabled) &&
+            isPartShadowEnabled(p, "collar")) ||
           (char.characterId === "chef" &&
             Boolean(p.spatula?.enabled) &&
             isPartShadowEnabled(p, "spatula"));

@@ -22,6 +22,7 @@ import {
   type BackdropId,
   type BackdropTransform,
   type CharacterPose,
+  type CustomAsset,
   getSyncedMediaTime,
   type HandleFilter,
   type JointPoint,
@@ -31,11 +32,15 @@ import {
   type OutlineRefId,
   PART_LABELS,
   type PartId,
+  type PlaybackClockState,
+  type PropInstance,
   type ReferenceVideoSettings,
+  resolveMediaTrim,
   type RigMode,
   STAGE_HEIGHT,
   STAGE_WIDTH,
 } from "../types/studio";
+import { getAudioContext } from "../engine/audioEngine";
 import {
   drawBackdrop,
   drawReferenceVideo,
@@ -59,6 +64,14 @@ import { KENNY_RIG_UNIT } from "../engine/kennyRig";
 import { CHEF_RIG_UNIT } from "../engine/chefRig";
 import { applyStageLighting } from "../engine/lightingRenderer";
 import { getHeadFaceMirrorX } from "../engine/layerOrder";
+import {
+  drawPropsLayer,
+  getPropStageCorners,
+  hitTestPropInstances,
+  resolvePropForStage,
+  stageOffsetToHandAttachmentOffset,
+  subscribeAssetImageLoads,
+} from "../engine/customAssets";
 
 interface StageViewportProps {
   frames: AnimationFrame[];
@@ -85,6 +98,7 @@ interface StageViewportProps {
   refVideoEl?: HTMLVideoElement | null;
   refVideoSettings?: ReferenceVideoSettings;
   hasRefVideo?: boolean;
+  playbackClockRef?: React.RefObject<PlaybackClockState>;
   onToggleRefVideoVisible?: () => void;
   onToggleRefVideoInvert?: () => void;
   showPivots: boolean;
@@ -296,6 +310,7 @@ export function StageViewport({
   refVideoEl = null,
   refVideoSettings,
   hasRefVideo = false,
+  playbackClockRef,
   onToggleRefVideoVisible,
   onToggleRefVideoInvert,
   showPivots,
@@ -331,6 +346,9 @@ export function StageViewport({
   const outlineCacheRef = useRef<Partial<Record<OutlineRefId, HTMLImageElement>>>({});
   const [outlineVersion, setOutlineVersion] = useState(0);
   const [videoRev, setVideoRev] = useState(0);
+  const pendingSeekRef = useRef<number | null>(null);
+  const lastPaintedVideoTimeRef = useRef<number>(-1);
+  const wasVideoActiveRef = useRef<boolean>(false);
   const [textureRev, setTextureRev] = useState(0);
   const [hoveredJoint, setHoveredJoint] = useState<JointPoint | null>(null);
   useEffect(() => subscribeAssetImageLoads(() => setTextureRev((v) => v + 1)), []);
@@ -424,35 +442,84 @@ export function StageViewport({
     img.src = OUTLINE_REFS[outlineRefId].src;
   }, [showOutlineRef, outlineRefId]);
 
-  // Listen to reference video frame readiness / seeks so stage updates cleanly
-  useEffect(() => {
-    if (!refVideoEl) return;
-    const bump = () => setVideoRev((v) => v + 1);
-    refVideoEl.addEventListener("loadeddata", bump);
-    refVideoEl.addEventListener("seeked", bump);
-    refVideoEl.addEventListener("canplay", bump);
-    return () => {
-      refVideoEl.removeEventListener("loadeddata", bump);
-      refVideoEl.removeEventListener("seeked", bump);
-      refVideoEl.removeEventListener("canplay", bump);
-    };
-  }, [refVideoEl]);
-
   const slotsBeforeCurrent = frames
     .slice(0, currentFrameIndex)
     .reduce((sum, f) => sum + Math.max(1, f.durationMultiplier), 0);
   const currentAnimSec = slotsBeforeCurrent / Math.max(1, fps);
 
-  // Keep reference video synced tightly to the trimmed active animation window
-  useEffect(() => {
-    if (!refVideoEl || !hasRefVideo || !refVideoSettings?.visible) {
-      if (refVideoEl && !refVideoEl.paused) {
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
+  const currentAnimSecRef = useRef(currentAnimSec);
+  currentAnimSecRef.current = currentAnimSec;
+  const refVideoSettingsRef = useRef(refVideoSettings);
+  refVideoSettingsRef.current = refVideoSettings;
+
+  const readLiveAnimSec = useCallback((): number => {
+    const clk = playbackClockRef?.current;
+    if (isPlayingRef.current && clk?.active) {
+      let elapsed = 0;
+      if (clk.usesAudioClock && clk.audioStartCtxSec !== null) {
         try {
-          refVideoEl.pause();
+          const actx = getAudioContext();
+          if (actx.state === "running") {
+            elapsed = Math.max(0, actx.currentTime - clk.audioStartCtxSec);
+          } else {
+            elapsed = Math.max(0, (performance.now() - clk.perfAnchorMs) / 1000);
+          }
         } catch {
-          // ignore
+          elapsed = Math.max(0, (performance.now() - clk.perfAnchorMs) / 1000);
+        }
+      } else {
+        elapsed = Math.max(0, (performance.now() - clk.perfAnchorMs) / 1000);
+      }
+      return clk.startAnimSec + elapsed;
+    }
+    return currentAnimSecRef.current;
+  }, [playbackClockRef]);
+
+  // Listen to reference video frame readiness / seeks & flush queued paused scrubs safely
+  useEffect(() => {
+    if (!refVideoEl) return;
+    const bump = () => setVideoRev((v) => v + 1);
+    const onSeeked = () => {
+      if (!isPlayingRef.current && pendingSeekRef.current !== null) {
+        const queued = pendingSeekRef.current;
+        pendingSeekRef.current = null;
+        if (Math.abs(refVideoEl.currentTime - queued) > 0.008) {
+          try {
+            refVideoEl.currentTime = queued;
+            return;
+          } catch {
+            // ignore
+          }
         }
       }
+      setVideoRev((v) => v + 1);
+    };
+    refVideoEl.addEventListener("loadeddata", bump);
+    refVideoEl.addEventListener("seeked", onSeeked);
+    refVideoEl.addEventListener("canplay", bump);
+    return () => {
+      refVideoEl.removeEventListener("loadeddata", bump);
+      refVideoEl.removeEventListener("seeked", onSeeked);
+      refVideoEl.removeEventListener("canplay", bump);
+    };
+  }, [refVideoEl]);
+
+  // Paused / Scrubbing / Trim sync (never cancels an in-flight seek; pre-parks on trim.start before offsetSec)
+  useEffect(() => {
+    if (isPlaying) return;
+    if (!refVideoEl) return;
+    if (!refVideoEl.paused) {
+      try {
+        refVideoEl.pause();
+      } catch {
+        // ignore
+      }
+    }
+    refVideoEl.playbackRate = 1;
+    if (!hasRefVideo || !refVideoSettings?.visible) {
+      pendingSeekRef.current = null;
       return;
     }
 
@@ -460,6 +527,11 @@ export function StageViewport({
       Number.isFinite(refVideoEl.duration) && refVideoEl.duration > 0
         ? refVideoEl.duration
         : 0;
+    const trim = resolveMediaTrim(
+      dur,
+      refVideoSettings.trimStartSec,
+      refVideoSettings.trimEndSec
+    );
     const sampleSec = getSyncedMediaTime(
       currentAnimSec,
       refVideoSettings.offsetSec,
@@ -468,8 +540,35 @@ export function StageViewport({
       refVideoSettings.trimEndSec
     );
 
-    if (sampleSec === null) {
-      if (!refVideoEl.paused) {
+    const target =
+      sampleSec !== null
+        ? dur > 0
+          ? Math.min(dur - 0.001, Math.max(0, sampleSec))
+          : Math.max(0, sampleSec)
+        : currentAnimSec < refVideoSettings.offsetSec
+        ? trim.start
+        : dur > 0
+        ? Math.min(dur - 0.001, Math.max(0, trim.end - 0.001))
+        : Math.max(0, trim.end);
+
+    if (refVideoEl.seeking) {
+      pendingSeekRef.current = target;
+    } else if (Math.abs(refVideoEl.currentTime - target) > 0.008) {
+      pendingSeekRef.current = null;
+      try {
+        refVideoEl.currentTime = target;
+      } catch {
+        // ignore
+      }
+    } else {
+      pendingSeekRef.current = null;
+    }
+  }, [refVideoEl, hasRefVideo, refVideoSettings, currentAnimSec, isPlaying]);
+
+  // Continuous playback phase-lock loop: locks reference video tightly to AudioContext / playbackClockRef
+  useEffect(() => {
+    if (!isPlaying || !refVideoEl || !hasRefVideo || !refVideoSettings?.visible) {
+      if (refVideoEl && !isPlaying && !refVideoEl.paused) {
         try {
           refVideoEl.pause();
         } catch {
@@ -479,34 +578,126 @@ export function StageViewport({
       return;
     }
 
-    const clamped = dur > 0 ? Math.min(dur - 0.001, Math.max(0, sampleSec)) : Math.max(0, sampleSec);
-    refVideoEl.playbackRate = 1;
+    pendingSeekRef.current = null;
+    let cancelled = false;
+    let rafId = 0;
+    let vfcId: number | null = null;
+    type VideoWithVFC = HTMLVideoElement & {
+      requestVideoFrameCallback?: (cb: () => void) => number;
+      cancelVideoFrameCallback?: (id: number) => void;
+    };
+    const vWithCallback = refVideoEl as VideoWithVFC;
 
-    if (isPlaying) {
-      // Snap on loop/start (frame 0) or when drift exceeds 70ms so audio & video stay locked
-      const maxDrift = currentFrameIndex === 0 ? 0.02 : 0.07;
-      if (Math.abs(refVideoEl.currentTime - clamped) > maxDrift) {
-        try {
-          refVideoEl.currentTime = clamped;
-        } catch {
-          // ignore
+    const scheduleVideoFrameHook = () => {
+      if (cancelled || typeof vWithCallback.requestVideoFrameCallback !== "function") return;
+      vfcId = vWithCallback.requestVideoFrameCallback(() => {
+        if (cancelled) return;
+        setVideoRev((v) => v + 1);
+        scheduleVideoFrameHook();
+      });
+    };
+    scheduleVideoFrameHook();
+
+    const syncTick = () => {
+      if (cancelled) return;
+      const s = refVideoSettingsRef.current;
+      if (!s || !s.visible) {
+        rafId = window.requestAnimationFrame(syncTick);
+        return;
+      }
+      const dur =
+        Number.isFinite(refVideoEl.duration) && refVideoEl.duration > 0
+          ? refVideoEl.duration
+          : 0;
+      const trim = resolveMediaTrim(dur, s.trimStartSec, s.trimEndSec);
+      const liveSec = readLiveAnimSec();
+      const expected = getSyncedMediaTime(
+        liveSec,
+        s.offsetSec,
+        dur,
+        s.trimStartSec,
+        s.trimEndSec
+      );
+
+      if (expected === null) {
+        if (!refVideoEl.paused) {
+          try {
+            refVideoEl.pause();
+          } catch {
+            // ignore
+          }
+        }
+        if (refVideoEl.playbackRate !== 1) refVideoEl.playbackRate = 1;
+        if (
+          liveSec < s.offsetSec &&
+          !refVideoEl.seeking &&
+          Math.abs(refVideoEl.currentTime - trim.start) > 0.02
+        ) {
+          try {
+            refVideoEl.currentTime = trim.start;
+          } catch {
+            // ignore
+          }
+        }
+        if (wasVideoActiveRef.current) {
+          wasVideoActiveRef.current = false;
+          setVideoRev((v) => v + 1);
+        }
+      } else {
+        wasVideoActiveRef.current = true;
+        const clamped =
+          dur > 0
+            ? Math.min(dur - 0.001, Math.max(0, expected))
+            : Math.max(0, expected);
+        const drift = clamped - refVideoEl.currentTime;
+
+        if (!refVideoEl.seeking) {
+          if (Math.abs(drift) > 0.22) {
+            refVideoEl.playbackRate = 1;
+            try {
+              refVideoEl.currentTime = clamped;
+            } catch {
+              // ignore
+            }
+          } else {
+            if (refVideoEl.paused) {
+              refVideoEl.muted = true;
+              refVideoEl.playbackRate = 1;
+              refVideoEl.play().catch(() => {});
+            } else {
+              // Proportional rate steering eliminates startup/clock drift without keyframe stutter
+              const targetRate =
+                Math.abs(drift) > 0.018
+                  ? Math.max(0.82, Math.min(1.25, 1 + drift * 2.8))
+                  : 1;
+              if (Math.abs(refVideoEl.playbackRate - targetRate) > 0.01) {
+                refVideoEl.playbackRate = targetRate;
+              }
+            }
+          }
+        }
+
+        if (
+          refVideoEl.readyState >= 2 &&
+          Math.abs(refVideoEl.currentTime - lastPaintedVideoTimeRef.current) > 0.005
+        ) {
+          setVideoRev((v) => v + 1);
         }
       }
-      if (refVideoEl.paused) {
-        refVideoEl.muted = true;
-        refVideoEl.play().catch(() => {});
+
+      rafId = window.requestAnimationFrame(syncTick);
+    };
+
+    rafId = window.requestAnimationFrame(syncTick);
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(rafId);
+      if (vfcId !== null && typeof vWithCallback.cancelVideoFrameCallback === "function") {
+        vWithCallback.cancelVideoFrameCallback(vfcId);
       }
-    } else {
-      if (!refVideoEl.paused) refVideoEl.pause();
-      if (Math.abs(refVideoEl.currentTime - clamped) > 0.015) {
-        try {
-          refVideoEl.currentTime = clamped;
-        } catch {
-          // ignore
-        }
-      }
-    }
-  }, [refVideoEl, hasRefVideo, refVideoSettings, currentAnimSec, currentFrameIndex, isPlaying]);
+      refVideoEl.playbackRate = 1;
+    };
+  }, [isPlaying, refVideoEl, hasRefVideo, refVideoSettings?.visible, readLiveAnimSec]);
 
   const currentFrame = frames[currentFrameIndex];
   const selectedChar =
@@ -551,24 +742,44 @@ export function StageViewport({
     ctx.clip();
     applyCameraTransform(ctx, currentFrame.camera, currentFrameIndex);
 
-    drawBackdrop(ctx, backdrop, customBackdropImage, customBackdropTransform);
+    const bgAsset =
+      backdrop === "custom-asset" && customBackdropAssetId
+        ? customAssets.find((a) => a.id === customBackdropAssetId) ?? null
+        : null;
+    drawBackdrop(ctx, backdrop, customBackdropImage, customBackdropTransform, bgAsset);
+
+    const hasBehindAttached = Boolean(
+      currentFrame.props?.some((p) => p.layer === "behind" && p.attachedTo)
+    );
+    const hasAnyAttached = Boolean(currentFrame.props?.some((p) => p.attachedTo));
+    const needJoints = (showPivots && !isPlaying) || hasAnyAttached;
+
+    if (!hasBehindAttached) {
+      drawPropsLayer(ctx, currentFrame.props, customAssets, "behind", lighting);
+    }
 
     const refVidDur =
       refVideoEl && Number.isFinite(refVideoEl.duration) && refVideoEl.duration > 0
         ? refVideoEl.duration
         : 0;
+    const activeAnimSec = isPlaying ? readLiveAnimSec() : currentAnimSec;
     const refVideoActive = Boolean(
       hasRefVideo &&
         refVideoEl &&
         refVideoSettings?.visible &&
         getSyncedMediaTime(
-          currentAnimSec,
+          activeAnimSec,
           refVideoSettings.offsetSec,
           refVidDur,
           refVideoSettings.trimStartSec,
           refVideoSettings.trimEndSec
         ) !== null
     );
+    if (refVideoActive && refVideoEl) {
+      lastPaintedVideoTimeRef.current = refVideoEl.currentTime;
+    } else {
+      lastPaintedVideoTimeRef.current = -1;
+    }
 
     if (refVideoActive && refVideoSettings?.layer === "behind") {
       drawReferenceVideo(
@@ -606,14 +817,6 @@ export function StageViewport({
       }
     }
 
-    const collectedRaw: JointPoint[] = [];
-    renderCharactersWithUnifiedShadows(ctx, currentFrame.characters, {
-      collectJoints: showPivots && !isPlaying ? collectedRaw : undefined,
-      selectedPart,
-      selectedCharacterId,
-      lighting,
-    });
-
     const cam = resolveFrameCamera(currentFrame.camera, currentFrameIndex);
     const toPureStage = (bx: number, by: number): [number, number] => {
       const cx = (bx / dpr - vpW / 2 - pan.x) / effectiveScale + STAGE_WIDTH / 2;
@@ -624,15 +827,73 @@ export function StageViewport({
       ];
     };
 
-    const stageJoints: JointPoint[] = collectedRaw.map((j) => {
-      const [px, py] = toPureStage(j.x, j.y);
-      if (j.endX !== undefined && j.endY !== undefined) {
-        const [ex, ey] = toPureStage(j.endX, j.endY);
-        return { ...j, x: px, y: py, endX: ex, endY: ey };
+    const collectedRaw: JointPoint[] = [];
+    let stageJoints: JointPoint[] = [];
+    if (hasBehindAttached) {
+      const charCanvas = document.createElement("canvas");
+      charCanvas.width = STAGE_WIDTH;
+      charCanvas.height = STAGE_HEIGHT;
+      const cctx = charCanvas.getContext("2d");
+      if (cctx) {
+        renderCharactersWithUnifiedShadows(cctx, currentFrame.characters, {
+          collectJoints: needJoints ? stageJoints : undefined,
+          selectedPart,
+          selectedCharacterId,
+          lighting,
+        });
+        drawPropsLayer(
+          ctx,
+          currentFrame.props,
+          customAssets,
+          "behind",
+          lighting,
+          stageJoints,
+          currentFrame.characters
+        );
+        ctx.drawImage(charCanvas, 0, 0);
+      } else {
+        renderCharactersWithUnifiedShadows(ctx, currentFrame.characters, {
+          collectJoints: needJoints ? collectedRaw : undefined,
+          selectedPart,
+          selectedCharacterId,
+          lighting,
+        });
+        stageJoints = collectedRaw.map((j) => {
+          const [px, py] = toPureStage(j.x, j.y);
+          if (j.endX !== undefined && j.endY !== undefined) {
+            const [ex, ey] = toPureStage(j.endX, j.endY);
+            return { ...j, x: px, y: py, endX: ex, endY: ey };
+          }
+          return { ...j, x: px, y: py };
+        });
       }
-      return { ...j, x: px, y: py };
-    });
+    } else {
+      renderCharactersWithUnifiedShadows(ctx, currentFrame.characters, {
+        collectJoints: needJoints ? collectedRaw : undefined,
+        selectedPart,
+        selectedCharacterId,
+        lighting,
+      });
+      stageJoints = collectedRaw.map((j) => {
+        const [px, py] = toPureStage(j.x, j.y);
+        if (j.endX !== undefined && j.endY !== undefined) {
+          const [ex, ey] = toPureStage(j.endX, j.endY);
+          return { ...j, x: px, y: py, endX: ex, endY: ey };
+        }
+        return { ...j, x: px, y: py };
+      });
+    }
     jointsRef.current = stageJoints;
+
+    drawPropsLayer(
+      ctx,
+      currentFrame.props,
+      customAssets,
+      "front",
+      lighting,
+      hasAnyAttached ? stageJoints : undefined,
+      currentFrame.characters
+    );
 
     applyStageLighting(ctx, lighting);
 
@@ -708,7 +969,10 @@ export function StageViewport({
     }
 
     if (selectedPropId && !isPlaying && currentFrame.props) {
-      const selProp = currentFrame.props.find((p) => p.id === selectedPropId);
+      const rawSelProp = currentFrame.props.find((p) => p.id === selectedPropId);
+      const selProp = rawSelProp
+        ? resolvePropForStage(rawSelProp, stageJoints, currentFrame.characters)
+        : null;
       const selAsset = selProp
         ? customAssets.find((a) => a.id === selProp.assetId)
         : null;
@@ -716,31 +980,50 @@ export function StageViewport({
         const c = getPropStageCorners(selProp, selAsset);
         const sInv = 1 / Math.max(0.25, effectiveScale * cam.zoom);
         ctx.save();
-        ctx.strokeStyle = "#2563eb";
-        ctx.lineWidth = 1.5 * sInv;
-        ctx.setLineDash([5 * sInv, 4 * sInv]);
+        // Dashed selection outline (white halo + dark studio ink)
         ctx.beginPath();
         ctx.moveTo(c.tl.x, c.tl.y);
         ctx.lineTo(c.tr.x, c.tr.y);
         ctx.lineTo(c.br.x, c.br.y);
         ctx.lineTo(c.bl.x, c.bl.y);
         ctx.closePath();
+        ctx.setLineDash([5 * sInv, 4 * sInv]);
+        ctx.strokeStyle = "rgba(255,255,255,0.9)";
+        ctx.lineWidth = 3.2 * sInv;
+        ctx.stroke();
+        ctx.strokeStyle = "#0a0a0a";
+        ctx.lineWidth = 1.4 * sInv;
         ctx.stroke();
         ctx.setLineDash([]);
+
+        // Rotate arm
         ctx.beginPath();
         ctx.moveTo(c.topMid.x, c.topMid.y);
         ctx.lineTo(c.rotateHandle.x, c.rotateHandle.y);
+        ctx.strokeStyle = "rgba(255,255,255,0.9)";
+        ctx.lineWidth = 3 * sInv;
         ctx.stroke();
-        const hs = 5 * sInv;
+        ctx.strokeStyle = "#0a0a0a";
+        ctx.lineWidth = 1.3 * sInv;
+        ctx.stroke();
+
+        // Corner scale handles
+        const hs = 4.75 * sInv;
+        ctx.lineWidth = 1.6 * sInv;
         for (const pt of [c.tl, c.tr, c.br, c.bl]) {
           ctx.fillStyle = "#ffffff";
+          ctx.strokeStyle = "#0a0a0a";
           ctx.fillRect(pt.x - hs, pt.y - hs, hs * 2, hs * 2);
           ctx.strokeRect(pt.x - hs, pt.y - hs, hs * 2, hs * 2);
         }
+
+        // Rotate knob
         ctx.beginPath();
-        ctx.arc(c.rotateHandle.x, c.rotateHandle.y, 5.5 * sInv, 0, Math.PI * 2);
-        ctx.fillStyle = "#ffffff";
+        ctx.arc(c.rotateHandle.x, c.rotateHandle.y, 5.25 * sInv, 0, Math.PI * 2);
+        ctx.fillStyle = "#0a0a0a";
         ctx.fill();
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 1.75 * sInv;
         ctx.stroke();
         ctx.restore();
       }
@@ -766,6 +1049,7 @@ export function StageViewport({
     refVideoEl,
     refVideoSettings,
     currentAnimSec,
+    readLiveAnimSec,
     videoRev,
     showPivots,
     rigMode,
@@ -784,7 +1068,7 @@ export function StageViewport({
     vpSize,
   ]);
 
-  const toRawCanvasCoords = (e: React.PointerEvent<HTMLCanvasElement>): [number, number] => {
+  const toRawCanvasCoords = (e: React.MouseEvent<HTMLCanvasElement>): [number, number] => {
     const canvas = canvasRef.current;
     if (!canvas) return [0, 0];
     const rect = canvas.getBoundingClientRect();
@@ -940,21 +1224,58 @@ export function StageViewport({
 
     // 0. Check active selected prop's scale/rotate handles first
     if (selectedPropId && currentFrame.props && onUpdateProp) {
-      const sp = currentFrame.props.find((p) => p.id === selectedPropId);
+      const rawSp = currentFrame.props.find((p) => p.id === selectedPropId);
+      const sp = rawSp
+        ? resolvePropForStage(rawSp, jointsRef.current, currentFrame.characters)
+        : null;
       const sa = sp ? customAssets.find((a) => a.id === sp.assetId) : null;
-      if (sp && sa && !sp.locked) {
+      if (rawSp && sp && sa && !rawSp.locked) {
         const c = getPropStageCorners(sp, sa);
+        const vpW = vpSizeRef.current.w || STAGE_WIDTH;
+        const vpH = vpSizeRef.current.h || STAGE_HEIGHT;
+        const cam = resolveFrameCamera(currentFrame.camera, currentFrameIndex);
+        const effectiveScale =
+          Math.min(vpW / STAGE_WIDTH, vpH / STAGE_HEIGHT) * zoomRef.current * cam.zoom;
         const hitR = 14 / Math.max(0.25, effectiveScale);
-        const dummyPose = currentFrame.characters[0]?.pose;
-        if (dummyPose) {
-          if (Math.hypot(mx - c.rotateHandle.x, my - c.rotateHandle.y) <= hitR) {
-            onCommitHistory("Rotate Prop");
+        const dummyPose = currentFrame.characters[0]?.pose ?? ({} as CharacterPose);
+        if (Math.hypot(mx - c.rotateHandle.x, my - c.rotateHandle.y) <= hitR) {
+          onCommitHistory("Rotate Prop");
+          dragRef.current = {
+            characterId: "",
+            partId: "root",
+            mode: "rotate-prop",
+            propId: rawSp.id,
+            startProp: {
+              ...sp,
+              attachedTo: rawSp.attachedTo ? { ...rawSp.attachedTo } : null,
+            },
+            pivotX: sp.x,
+            pivotY: sp.y,
+            startMouseX: mx,
+            startMouseY: my,
+            startRawX: rawX,
+            startRawY: rawY,
+            startPanX: panRef.current.x,
+            startPanY: panRef.current.y,
+            startAngle: Math.atan2(my - sp.y, mx - sp.x) * (180 / Math.PI),
+            startPose: dummyPose,
+          };
+          setDragHint("Drag to rotate prop (Shift snaps 15°)");
+          canvas?.setPointerCapture(e.pointerId);
+          return;
+        }
+        for (const corner of [c.tl, c.tr, c.br, c.bl]) {
+          if (Math.hypot(mx - corner.x, my - corner.y) <= hitR) {
+            onCommitHistory("Scale Prop");
             dragRef.current = {
               characterId: "",
               partId: "root",
-              mode: "rotate-prop",
-              propId: sp.id,
-              startProp: { ...sp },
+              mode: "scale-prop",
+              propId: rawSp.id,
+              startProp: {
+                ...sp,
+                attachedTo: rawSp.attachedTo ? { ...rawSp.attachedTo } : null,
+              },
               pivotX: sp.x,
               pivotY: sp.y,
               startMouseX: mx,
@@ -963,37 +1284,12 @@ export function StageViewport({
               startRawY: rawY,
               startPanX: panRef.current.x,
               startPanY: panRef.current.y,
-              startAngle: Math.atan2(my - sp.y, mx - sp.x) * (180 / Math.PI),
+              startAngle: 0,
               startPose: dummyPose,
             };
-            setDragHint("Drag to rotate prop (Shift snaps 15°)");
+            setDragHint("Drag corner to scale prop");
             canvas?.setPointerCapture(e.pointerId);
             return;
-          }
-          for (const corner of [c.tl, c.tr, c.br, c.bl]) {
-            if (Math.hypot(mx - corner.x, my - corner.y) <= hitR) {
-              onCommitHistory("Scale Prop");
-              dragRef.current = {
-                characterId: "",
-                partId: "root",
-                mode: "scale-prop",
-                propId: sp.id,
-                startProp: { ...sp },
-                pivotX: sp.x,
-                pivotY: sp.y,
-                startMouseX: mx,
-                startMouseY: my,
-                startRawX: rawX,
-                startRawY: rawY,
-                startPanX: panRef.current.x,
-                startPanY: panRef.current.y,
-                startAngle: 0,
-                startPose: dummyPose,
-              };
-              setDragHint("Drag corner to scale prop");
-              canvas?.setPointerCapture(e.pointerId);
-              return;
-            }
           }
         }
       }
@@ -1005,34 +1301,46 @@ export function StageViewport({
       customAssets,
       mx,
       my,
-      "front"
+      "front",
+      jointsRef.current,
+      currentFrame.characters
     );
     if (hitFrontProp && onSelectProp && onUpdateProp) {
-      const dummyPose = currentFrame.characters[0]?.pose;
+      const dummyPose = currentFrame.characters[0]?.pose ?? ({} as CharacterPose);
+      const resolvedFront = resolvePropForStage(
+        hitFrontProp,
+        jointsRef.current,
+        currentFrame.characters
+      );
       onSelectProp(hitFrontProp.id);
-      if (dummyPose) {
-        onCommitHistory("Move Prop");
-        dragRef.current = {
-          characterId: "",
-          partId: "root",
-          mode: "move-prop",
-          propId: hitFrontProp.id,
-          startProp: { ...hitFrontProp },
-          pivotX: hitFrontProp.x,
-          pivotY: hitFrontProp.y,
-          startMouseX: mx,
-          startMouseY: my,
-          startRawX: rawX,
-          startRawY: rawY,
-          startPanX: panRef.current.x,
-          startPanY: panRef.current.y,
-          startAngle: 0,
-          startPose: dummyPose,
-        };
-        setDragHint(`Drag to move ${hitFrontProp.name} · Double-click to edit`);
-        canvas?.setPointerCapture(e.pointerId);
-        return;
-      }
+      onCommitHistory("Move Prop");
+      dragRef.current = {
+        characterId: "",
+        partId: "root",
+        mode: "move-prop",
+        propId: hitFrontProp.id,
+        startProp: {
+          ...resolvedFront,
+          attachedTo: hitFrontProp.attachedTo ? { ...hitFrontProp.attachedTo } : null,
+        },
+        pivotX: resolvedFront.x,
+        pivotY: resolvedFront.y,
+        startMouseX: mx,
+        startMouseY: my,
+        startRawX: rawX,
+        startRawY: rawY,
+        startPanX: panRef.current.x,
+        startPanY: panRef.current.y,
+        startAngle: 0,
+        startPose: dummyPose,
+      };
+      setDragHint(
+        hitFrontProp.attachedTo
+          ? `Drag to adjust ${hitFrontProp.name} in hand · Double-click to edit`
+          : `Drag to move ${hitFrontProp.name} · Double-click to edit`
+      );
+      canvas?.setPointerCapture(e.pointerId);
+      return;
     }
 
     const hit = showPivots ? findHitJoint(mx, my) : null;
@@ -1171,34 +1479,46 @@ export function StageViewport({
       customAssets,
       mx,
       my,
-      "behind"
+      "behind",
+      jointsRef.current,
+      currentFrame.characters
     );
     if (hitBehindProp && onSelectProp && onUpdateProp) {
-      const dummyPose = currentFrame.characters[0]?.pose;
+      const dummyPose = currentFrame.characters[0]?.pose ?? ({} as CharacterPose);
+      const resolvedBehind = resolvePropForStage(
+        hitBehindProp,
+        jointsRef.current,
+        currentFrame.characters
+      );
       onSelectProp(hitBehindProp.id);
-      if (dummyPose) {
-        onCommitHistory("Move Prop");
-        dragRef.current = {
-          characterId: "",
-          partId: "root",
-          mode: "move-prop",
-          propId: hitBehindProp.id,
-          startProp: { ...hitBehindProp },
-          pivotX: hitBehindProp.x,
-          pivotY: hitBehindProp.y,
-          startMouseX: mx,
-          startMouseY: my,
-          startRawX: rawX,
-          startRawY: rawY,
-          startPanX: panRef.current.x,
-          startPanY: panRef.current.y,
-          startAngle: 0,
-          startPose: dummyPose,
-        };
-        setDragHint(`Drag to move ${hitBehindProp.name} · Double-click to edit`);
-        canvas?.setPointerCapture(e.pointerId);
-        return;
-      }
+      onCommitHistory("Move Prop");
+      dragRef.current = {
+        characterId: "",
+        partId: "root",
+        mode: "move-prop",
+        propId: hitBehindProp.id,
+        startProp: {
+          ...resolvedBehind,
+          attachedTo: hitBehindProp.attachedTo ? { ...hitBehindProp.attachedTo } : null,
+        },
+        pivotX: resolvedBehind.x,
+        pivotY: resolvedBehind.y,
+        startMouseX: mx,
+        startMouseY: my,
+        startRawX: rawX,
+        startRawY: rawY,
+        startPanX: panRef.current.x,
+        startPanY: panRef.current.y,
+        startAngle: 0,
+        startPose: dummyPose,
+      };
+      setDragHint(
+        hitBehindProp.attachedTo
+          ? `Drag to adjust ${hitBehindProp.name} in hand · Double-click to edit`
+          : `Drag to move ${hitBehindProp.name} · Double-click to edit`
+      );
+      canvas?.setPointerCapture(e.pointerId);
+      return;
     }
 
     onSelectProp?.(null);
@@ -1275,6 +1595,35 @@ export function StageViewport({
 
     if (drag.mode === "move-prop" && drag.propId && drag.startProp && onUpdateProp) {
       const sp = drag.startProp;
+      if (sp.attachedTo) {
+        const att = sp.attachedTo;
+        const joint = jointsRef.current.find(
+          (j) => j.characterId === att.characterId && j.partId === att.hand
+        );
+        if (joint) {
+          const nextStageX = sp.x + dx;
+          const nextStageY = sp.y + dy;
+          const handOff = stageOffsetToHandAttachmentOffset(
+            nextStageX - joint.x,
+            nextStageY - joint.y,
+            joint,
+            att.handBaseAngle ?? 0
+          );
+          onUpdateProp(drag.propId, (p) =>
+            p.attachedTo
+              ? {
+                  ...p,
+                  attachedTo: {
+                    ...p.attachedTo,
+                    offsetX: Math.round(handOff.offsetX),
+                    offsetY: Math.round(handOff.offsetY),
+                  },
+                }
+              : p
+          );
+          return;
+        }
+      }
       onUpdateProp(drag.propId, (p) => ({
         ...p,
         x: Math.round(sp.x + dx),
@@ -1301,6 +1650,23 @@ export function StageViewport({
     if (drag.mode === "rotate-prop" && drag.propId && drag.startProp && onUpdateProp) {
       const sp = drag.startProp;
       const ang = Math.atan2(my - sp.y, mx - sp.x) * (180 / Math.PI);
+      if (sp.attachedTo) {
+        const deltaRot = ang - drag.startAngle;
+        let nextRotOff = sp.attachedTo.rotationOffset + deltaRot;
+        if (e.shiftKey) nextRotOff = Math.round(nextRotOff / 15) * 15;
+        onUpdateProp(drag.propId, (p) =>
+          p.attachedTo
+            ? {
+                ...p,
+                attachedTo: {
+                  ...p.attachedTo,
+                  rotationOffset: Math.round(nextRotOff),
+                },
+              }
+            : p
+        );
+        return;
+      }
       let nextRot = sp.rotation + (ang - drag.startAngle);
       if (e.shiftKey) nextRot = Math.round(nextRot / 15) * 15;
       onUpdateProp(drag.propId, (p) => ({ ...p, rotation: Math.round(nextRot) }));
@@ -1489,9 +1855,9 @@ export function StageViewport({
       </div>
 
       {/* Stage Toolbar — grouped into Tools, Guides, Quick Pose, View & History */}
-      <div className="shrink-0 h-11 px-3.5 flex items-center justify-between gap-3 border-t border-neutral-200 bg-white overflow-x-auto">
+      <div className="shrink-0 h-11 px-4 flex items-center justify-between gap-3 border-t border-neutral-200 bg-white overflow-x-auto">
         <div className="flex items-center gap-2 shrink-0">
-          {/* Tools */}
+          {/* Transform Tools */}
           <div className="flex items-center gap-0.5 p-0.5 h-7 rounded-md bg-neutral-100 border border-neutral-200">
             {(
               [
@@ -1524,12 +1890,12 @@ export function StageViewport({
 
           <span className="h-4 w-px bg-neutral-200 shrink-0" aria-hidden="true" />
 
-          {/* Guides */}
-          <div className="flex items-center gap-1 shrink-0">
+          {/* Stage Guides & Reference */}
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={onTogglePivots}
-              className={`inline-flex items-center h-7 px-2 rounded-md text-[11px] font-medium transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer border ${
+              className={`inline-flex items-center h-7 px-2.5 rounded-md text-[11px] font-medium transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer border ${
                 showPivots
                   ? "bg-neutral-950 text-white border-neutral-950"
                   : "bg-white text-neutral-600 border-neutral-200 hover:text-neutral-950 hover:border-neutral-400"
@@ -1570,7 +1936,7 @@ export function StageViewport({
             <button
               type="button"
               onClick={onToggleOnionSkin}
-              className={`inline-flex items-center gap-1 h-7 px-2 rounded-md text-[11px] font-medium transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer border ${
+              className={`inline-flex items-center gap-1 h-7 px-2.5 rounded-md text-[11px] font-medium transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer border ${
                 onionSkin.enabled
                   ? "bg-neutral-950 text-white border-neutral-950"
                   : "bg-white text-neutral-600 border-neutral-200 hover:text-neutral-950 hover:border-neutral-400"
@@ -1582,11 +1948,11 @@ export function StageViewport({
             </button>
 
             {hasRefVideo && onToggleRefVideoVisible && (
-              <div className="inline-flex items-center rounded-md border border-neutral-200 overflow-hidden h-7 shrink-0">
+              <div className="inline-flex items-center rounded-md border border-neutral-200 overflow-hidden h-7 shrink-0 divide-x divide-neutral-200">
                 <button
                   type="button"
                   onClick={onToggleRefVideoVisible}
-                  className={`inline-flex items-center gap-1 h-full px-2 text-[11px] font-medium transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
+                  className={`inline-flex items-center gap-1 h-full px-2.5 text-[11px] font-medium transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
                     refVideoSettings?.visible
                       ? "bg-neutral-950 text-white"
                       : "bg-white text-neutral-600 hover:text-neutral-950"
@@ -1600,10 +1966,10 @@ export function StageViewport({
                   <button
                     type="button"
                     onClick={onToggleRefVideoInvert}
-                    className={`inline-flex items-center justify-center h-full px-1.5 border-l transition-colors duration-150 cursor-pointer ${
+                    className={`inline-flex items-center justify-center h-full px-2 transition-colors duration-150 cursor-pointer ${
                       refVideoSettings?.invertColors
-                        ? "bg-neutral-950 text-white border-neutral-800"
-                        : "bg-white text-neutral-500 border-neutral-200 hover:text-neutral-950 hover:bg-neutral-50"
+                        ? "bg-neutral-950 text-white"
+                        : "bg-white text-neutral-500 hover:text-neutral-950 hover:bg-neutral-50"
                     }`}
                     title={
                       refVideoSettings?.invertColors
@@ -1622,14 +1988,14 @@ export function StageViewport({
           <span className="h-4 w-px bg-neutral-200 shrink-0" aria-hidden="true" />
 
           {/* Quick Pose Actions */}
-          <div className="flex items-center gap-1 shrink-0">
+          <div className="inline-flex items-center h-7 rounded-md border border-neutral-200 bg-white overflow-hidden divide-x divide-neutral-200 shrink-0">
             <button
               type="button"
               onClick={onToggleShadow}
-              className={`inline-flex items-center justify-center w-7 h-7 rounded-md transition-colors duration-150 cursor-pointer border ${
+              className={`inline-flex items-center justify-center w-7 h-full transition-colors duration-150 cursor-pointer ${
                 selectedChar?.pose.showPaperShadow
-                  ? "bg-neutral-950 text-white border-neutral-950"
-                  : "bg-white text-neutral-600 border-neutral-200 hover:text-neutral-950 hover:border-neutral-400"
+                  ? "bg-neutral-950 text-white"
+                  : "bg-white text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100"
               }`}
               title="Toggle character shadows"
               aria-label="Toggle character shadows"
@@ -1640,7 +2006,7 @@ export function StageViewport({
             <button
               type="button"
               onClick={onFlipCharacter}
-              className="inline-flex items-center justify-center w-7 h-7 rounded-md bg-white text-neutral-600 border border-neutral-200 hover:text-neutral-950 hover:border-neutral-400 transition-colors duration-150 cursor-pointer"
+              className="inline-flex items-center justify-center w-7 h-full bg-white text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100 transition-colors duration-150 cursor-pointer"
               title="Mirror character horizontally"
               aria-label="Mirror character horizontally"
             >
@@ -1650,7 +2016,7 @@ export function StageViewport({
             <button
               type="button"
               onClick={onResetPose}
-              className="inline-flex items-center justify-center w-7 h-7 rounded-md bg-white text-neutral-600 border border-neutral-200 hover:text-neutral-950 hover:border-neutral-400 transition-colors duration-150 cursor-pointer"
+              className="inline-flex items-center justify-center w-7 h-full bg-white text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100 transition-colors duration-150 cursor-pointer"
               title="Reset character to default front pose"
               aria-label="Reset pose"
             >
@@ -1661,7 +2027,7 @@ export function StageViewport({
 
         {/* View & History */}
         <div className="flex items-center gap-2 shrink-0">
-          <div className="flex items-center h-7 rounded-md border border-neutral-200 bg-white overflow-hidden">
+          <div className="inline-flex items-center h-7 rounded-md border border-neutral-200 bg-white overflow-hidden divide-x divide-neutral-200">
             <button
               type="button"
               onClick={() => stepZoom(1 / 1.25)}
@@ -1674,7 +2040,7 @@ export function StageViewport({
             <button
               type="button"
               onClick={resetView}
-              className="font-mono-num h-full text-[11px] font-medium text-neutral-900 px-1.5 min-w-[42px] text-center hover:bg-neutral-100 cursor-pointer transition-colors duration-150"
+              className="font-mono-num h-full text-[11px] font-medium text-neutral-900 px-2 min-w-[44px] text-center hover:bg-neutral-100 cursor-pointer transition-colors duration-150"
               title="Reset zoom & pan to 100%"
             >
               {Math.round(zoom * 100)}%
@@ -1691,7 +2057,7 @@ export function StageViewport({
             <button
               type="button"
               onClick={resetView}
-              className="h-full px-1.5 text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100 cursor-pointer border-l border-neutral-200 transition-colors duration-150"
+              className="h-full px-1.5 text-neutral-600 hover:text-neutral-950 hover:bg-neutral-100 cursor-pointer transition-colors duration-150"
               title="Fit stage to view"
               aria-label="Fit stage to view"
             >
@@ -1734,12 +2100,12 @@ export function StageViewport({
 
           <span className="h-4 w-px bg-neutral-200 shrink-0" aria-hidden="true" />
 
-          <div className="flex items-center gap-1">
+          <div className="inline-flex items-center h-7 rounded-md border border-neutral-200 bg-white overflow-hidden divide-x divide-neutral-200">
             <button
               type="button"
               onClick={onUndo}
               disabled={!canUndo}
-              className="inline-flex items-center justify-center w-7 h-7 rounded-md bg-white border border-neutral-200 text-neutral-700 hover:text-neutral-950 hover:border-neutral-400 disabled:opacity-30 disabled:pointer-events-none transition-colors duration-150 cursor-pointer"
+              className="inline-flex items-center justify-center w-7 h-full bg-white text-neutral-700 hover:text-neutral-950 hover:bg-neutral-100 disabled:opacity-30 disabled:pointer-events-none transition-colors duration-150 cursor-pointer"
               title={undoLabel ? `Undo: ${undoLabel} (Ctrl+Z)` : "Undo (Ctrl+Z)"}
               aria-label={undoLabel ? `Undo: ${undoLabel}` : "Undo"}
             >
@@ -1749,7 +2115,7 @@ export function StageViewport({
               type="button"
               onClick={onRedo}
               disabled={!canRedo}
-              className="inline-flex items-center justify-center w-7 h-7 rounded-md bg-white border border-neutral-200 text-neutral-700 hover:text-neutral-950 hover:border-neutral-400 disabled:opacity-30 disabled:pointer-events-none transition-colors duration-150 cursor-pointer"
+              className="inline-flex items-center justify-center w-7 h-full bg-white text-neutral-700 hover:text-neutral-950 hover:bg-neutral-100 disabled:opacity-30 disabled:pointer-events-none transition-colors duration-150 cursor-pointer"
               title={redoLabel ? `Redo: ${redoLabel} (Ctrl+Y)` : "Redo (Ctrl+Y)"}
               aria-label={redoLabel ? `Redo: ${redoLabel}` : "Redo"}
             >

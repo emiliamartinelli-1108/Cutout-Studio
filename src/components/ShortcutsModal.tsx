@@ -29,11 +29,11 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
       role="dialog"
       aria-modal="true"
       aria-label="Keyboard shortcuts"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-neutral-950/50 p-4"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-sm rounded-lg bg-white border border-neutral-200 shadow-lg overflow-hidden"
+        className="w-full max-w-sm rounded-xl bg-white border border-neutral-200 shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-5 py-3.5 flex items-center justify-between border-b border-neutral-200">
